@@ -219,6 +219,14 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('33 2026-11-15T12:00Z feat/prompt-cache-clock', (('+', 'prompt_cache_clock', 'transcript_revision'),)),
         # Explicit tri-state project membership (NULL=infer, ""=detached, "<id>"=assigned).
         ('34 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
+        ('35 2026-12-09T13:40Z local-auto-recall', (
+            ('+', 'auto_recall_attempt_count', 'project_id'),
+            ('+', 'auto_recall_success_count', 'auto_recall_attempt_count'),
+            ('+', 'auto_recall_failure_count', 'auto_recall_success_count'),
+            ('+', 'auto_recall_total_latency_ms', 'auto_recall_failure_count'),
+            ('+', 'auto_recall_min_latency_ms', 'auto_recall_total_latency_ms'),
+            ('+', 'auto_recall_max_latency_ms', 'auto_recall_min_latency_ms'),
+        )),
         ),
     ),
     "messages": _TableHistory(
