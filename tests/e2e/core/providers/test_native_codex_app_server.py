@@ -168,8 +168,12 @@ def test_resume_fallback_seeds_history_then_rebinds_new_thread(runs):
     old_thread = _started_thread_id(run, 0)
     assert [r["params"]["threadId"] for r in run.process_requests(1, "thread/resume")] == [old_thread]
     new_thread = _started_thread_id(run, 1)
-    seed = run.process_requests(1, "thread/start")[0]["params"].get("developerInstructions") or ""
-    assert SEED_MARKER in seed, "fallback thread/start must carry the prior conversation"
+    seed = ""
+    for item in run.process_requests(1, "turn/start")[0]["params"].get("input") or []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            seed = item.get("text") or ""
+            break
+    assert SEED_MARKER in seed, "fallback first turn must carry the prior conversation as user input"
     history = seed[seed.index(SEED_MARKER):]
     for needle in ("first prompt USER-ONE", "SEED-OUT", "SEED-FINAL-ONE"):
         assert history.count(needle) == 1, f"{needle!r} seeded {history.count(needle)}x:\n{history}"
