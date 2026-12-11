@@ -38,7 +38,7 @@ def _assert_refused(module, tree, helper, audit, scope, expression):
     (COORDINATION, "SQLiteCoordinationRepository", "_ledger_setup", "holder"),
 ])
 @pytest.mark.parametrize("change", [
-    "unlocked", "handoff", "context_expr", "wrong_lock", "extra_manager", "lookalike", "rebind",
+    "unlocked", "handoff", "context_expr", "wrong_lock", "extra_manager", "lookalike", "rebind", "duplicate_import",
     "ignored_acquire", "wrong_release", "def", "async_def", "lambda", "class",
 ])
 def test_native_context_accepts_only_its_owned_body(sources, audit, module, owner_class, owner_method, receiver, change):
@@ -62,13 +62,19 @@ def test_native_context_accepts_only_its_owned_body(sources, audit, module, owne
         owner.name = "audit_lookalike"
         scope = f"{owner_class}.audit_lookalike"
         lock.body.append(_stmt(expr))
-    elif change in {"wrong_lock", "extra_manager", "rebind", "ignored_acquire", "wrong_release"}:
+    elif change in {"wrong_lock", "extra_manager", "rebind", "duplicate_import", "ignored_acquire", "wrong_release"}:
         if change == "wrong_lock":
             lock.items[-1].context_expr.args[0].attr = "_read_conns_lock"
         elif change == "extra_manager":
             lock.items.append(ast.withitem(ast.parse("nullcontext()", mode="eval").body, None))
         elif change == "rebind":
             tree.body.append(_stmt("writer_mutex_until = nullcontext"))
+        elif change == "duplicate_import":
+            # Python assigns both aliases in order; the second shadows the actual mutex helper.
+            binding = next(node for node in tree.body if isinstance(node, ast.ImportFrom)
+                           and node.module == "persistence.sqlite._state.write"
+                           and any(a.name == "writer_mutex_until" for a in node.names))
+            binding.names.append(ast.alias(name="audit_noop_context", asname="writer_mutex_until"))
         elif change == "ignored_acquire":
             helper = helper.replace("if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):",
                                     "if lock.acquire(timeout=max(0.0, deadline - time.monotonic())):")

@@ -69,8 +69,10 @@ def _local_nodes(body):
 def _bindings(nodes, name):
     for node in nodes:
         if isinstance(node, (ast.ImportFrom, ast.Import)):
-            if any((a.asname or a.name.partition(".")[0]) in {name, "*"} for a in node.names):
-                yield node
+            # Count each binding, even when one statement assigns the same name twice.
+            for alias in node.names:
+                if (alias.asname or alias.name.partition(".")[0]) in {name, "*"}:
+                    yield node
         elif isinstance(node, ast.Name):
             if node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
                 yield node
