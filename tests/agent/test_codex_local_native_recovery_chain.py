@@ -19,8 +19,7 @@ pytestmark = pytest.mark.usefixtures("inert_codex_boundaries")
 
 
 def test_native_prefetch_to_ack_to_durable_reload_chain(tmp_path, monkeypatch):
-    # Check the worker receipts for metrics and the owner-side transcript/ACK.
-    db, agent = local_db_agent(tmp_path, session_id="native-positive-chain", worker_store=True)
+    db, agent = local_db_agent(tmp_path, session_id="native-positive-chain")
     visible = "What is the approved release target?"
     recall = "approved staging candidate, not production"
     plugin = "cutover remains held"
