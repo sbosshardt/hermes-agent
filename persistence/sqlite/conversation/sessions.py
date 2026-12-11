@@ -225,6 +225,12 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         tool_names=row.get("tool_names"),
         prompt_cache_clock=row.get("prompt_cache_clock"),
         project_id=row.get("project_id"),
+        auto_recall_attempt_count=row.get("auto_recall_attempt_count", 0),
+        auto_recall_success_count=row.get("auto_recall_success_count", 0),
+        auto_recall_failure_count=row.get("auto_recall_failure_count", 0),
+        auto_recall_total_latency_ms=row.get("auto_recall_total_latency_ms", 0),
+        auto_recall_min_latency_ms=row.get("auto_recall_min_latency_ms"),
+        auto_recall_max_latency_ms=row.get("auto_recall_max_latency_ms"),
         fork_after_row_id=(
             fid
             if isinstance(

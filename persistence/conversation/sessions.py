@@ -472,6 +472,12 @@ class SessionRecord:
     project_id: Optional[str] = None
     #: Durable message row id of the last inherited message copied when this branch was created (0 if empty).
     fork_after_row_id: Optional[int] = None
+    auto_recall_attempt_count: int = 0
+    auto_recall_success_count: int = 0
+    auto_recall_failure_count: int = 0
+    auto_recall_total_latency_ms: int = 0
+    auto_recall_min_latency_ms: Optional[int] = None
+    auto_recall_max_latency_ms: Optional[int] = None
 
     def as_session_row(self) -> dict[str, JsonValue]:
         return {**self._row_cells(), **self._marker_cells()}

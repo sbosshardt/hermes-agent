@@ -45,6 +45,8 @@ def _cells(record, **cells):
         "profile_name": record.profile_name, "transport_profile": None, "rewind_count": 0, "archived": 0,
         "auto_archived": 0, "pinned": 0, "hidden": 0, "last_read_at": None, "tool_names": None, "transcript_revision": 0,
         "prompt_cache_clock": None, "project_id": None,
+        "auto_recall_attempt_count": 0, "auto_recall_success_count": 0, "auto_recall_failure_count": 0,
+        "auto_recall_total_latency_ms": 0, "auto_recall_min_latency_ms": None, "auto_recall_max_latency_ms": None,
     }
     assert set(cells) <= set(row)
     return {**row, **cells}
