@@ -1162,6 +1162,7 @@ def _stamp_acknowledged_codex_sidecar(
     agent: Any, msg: dict[str, Any], wire_content: str, *, preflight_compressed: bool,
 ) -> None:
     """Attach accepted current suffix, never historical seed, to one exact row."""
+    from agent.agent_init_session import agent_interface
     from agent.codex_runtime_history_seed import SIDECAR_PROVENANCE_KEY, sidecar_provenance
     from agent.memory_context import sanitize_context
     from agent.session_persistence import _persist_lock, durable_user_row_content
@@ -1181,6 +1182,9 @@ def _stamp_acknowledged_codex_sidecar(
         api_content = None if wire_content == sanitize_context(durable).strip() else wire_content
         marker = sidecar_provenance(durable, api_content) if api_content is not None else None
         db, row_id = getattr(agent, "_session_db", None), msg.get("_row_id")
+        store = agent_interface(agent)
+        if store is not None:
+            db = store.messages
         if "_row_id" in msg and (isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0):
             return
         if db is not None and isinstance(row_id, int):

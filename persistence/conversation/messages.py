@@ -1239,12 +1239,12 @@ class MessageRepository(Protocol):
         """Stamp ``display_kind`` and replace ``display_metadata`` on the newest active row with this role and content; False when none matches or an argument is empty."""
         ...
 
-    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
+    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         """Stamp ``api_content`` on the newest active ``user`` row when its content equals ``content``; False otherwise. Only safe when the caller knows that row is the message it sent; ``set_message_api_content`` addresses a row by id."""
         ...
 
-    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: str) -> bool:
-        """Stamp ``api_content`` on one active ``user`` row of the session whose content equals ``content``; False otherwise."""
+    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
+        """Stamp ``api_content`` on one matching active user row; optionally merge-patch display metadata in the same write."""
         ...
 
     def record_compression_cooldown(self, session_id: SessionId, until: float, error: Optional[str] = None) -> None:

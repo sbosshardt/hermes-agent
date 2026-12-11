@@ -1593,7 +1593,8 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
     # build's) needs the index, so rows this build wrote never pay for it. Indexed in order: same shadowing.
     unindexed_tool_owners: list[dict[str, Any]] = []
     for row in rows:
-        content = _loaded_view_content(row["role"], _decode_content(row["content"]))
+        raw_content = _decode_content(row["content"])
+        content = _loaded_view_content(row["role"], raw_content)
         # Underscore-prefixed like ``_row_id``: transports strip it before the wire; compression's
         # assembly copies strip it so rotated child handoffs still flush (_fresh_compaction_message_copy).
         msg = {"role": row["role"], "content": content, _DB_PERSISTED_MARKER_KEY: True}
@@ -1611,6 +1612,15 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         _restore_identity_columns(row, msg)
         msg.update((col, row[col]) for col in ("api_content", "display_kind") if row[col])
         if row["display_metadata"] and (decoded := _decode_display_metadata(row["display_metadata"])) is not None:
+            if row["role"] == "user" and "_codex_history_sidecar" in decoded:
+                # Compare against the durable bytes before projection. Rebinding a
+                # stale marker against normalized text would authorize a rewritten row.
+                from agent.codex_runtime_history_seed import SIDECAR_PROVENANCE_KEY, sidecar_provenance
+                marker = decoded.pop(SIDECAR_PROVENANCE_KEY)
+                wire = row["api_content"]
+                if (isinstance(marker, str) and isinstance(raw_content, str) and isinstance(content, str)
+                        and isinstance(wire, str) and marker == sidecar_provenance(raw_content, wire)):
+                    decoded[SIDECAR_PROVENANCE_KEY] = sidecar_provenance(content, wire)
             msg["display_metadata"] = decoded
             lift_data_use(msg)
         if include_summary_markers and row["_compressed_summary"]:
