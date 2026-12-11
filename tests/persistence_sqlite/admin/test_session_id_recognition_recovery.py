@@ -105,6 +105,13 @@ def test_layout_inference_survives_every_derived_id_shape(store, tmp_path) -> No
             parent_session_id=parent)
     conn = connect()
     try:
+        # Give inference actual v1 evidence. With only defaulted integer cells
+        # at the end, the v0.23 fork's ALTER-added counters could fit too.
+        conn.execute(
+            "UPDATE sessions SET handoff_state = 'failed', handoff_error = 'Synthetic handoff failure', "
+            "tool_names = '[\"fixture\"]', prompt_cache_clock = '{}', project_id = 'fixture', "
+            "transcript_revision = 3 WHERE id = ?", (DERIVED_IDS[0],),
+        )
         columns, rows = _sessions_rows(conn)
     finally:
         conn.close()
