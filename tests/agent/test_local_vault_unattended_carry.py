@@ -40,7 +40,7 @@ def bot_vault(tmp_path, monkeypatch):
     events = []
     unexpected = []
     state = {"account": "bot@example.test", "password": "toy-site-one", "uri": "https://catalog.example.test/login",
-             "sync_ok": True, "otp": True}
+             "sync_ok": True, "otp": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}
 
     def deny(*_args, **_kwargs):
         caller = sys._getframe(1)
@@ -63,13 +63,14 @@ def bot_vault(tmp_path, monkeypatch):
             ("unlock", "--raw", "--nointeraction", "--passwordenv", "HERMES_BW_MASTER"),
             ("sync", "--nointeraction"),
             ("list", "items", "--nointeraction"),
+            ("get", "item", "toy-id", "--nointeraction"),
             ("get", "password", "toy-id", "--nointeraction"),
             ("get", "totp", "toy-id", "--nointeraction"),
         }
         if tuple(args) not in allowed:
             return deny()
         action = args[0]
-        events.append({"action": action, "argv_safe": "toy-only-master" not in " ".join(args),
+        events.append({"action": action, "command": tuple(args[:-1]), "argv_safe": "toy-only-master" not in " ".join(args),
                        "master_env": kwargs.get("env", {}).get("HERMES_BW_MASTER") == "toy-only-master",
                        "session": bool(kwargs.get("env", {}).get("BW_SESSION"))})
         if action == "status":
@@ -80,12 +81,15 @@ def bot_vault(tmp_path, monkeypatch):
             stdout, returncode = "", 1
         elif action == "sync":
             stdout, returncode = ("Synced", 0) if state["sync_ok"] else ("", 1)
-        elif action == "list":
-            item = {"id": "toy-id", "type": 1, "name": "Bot Catalog", "login": {
+        elif action == "list" or args[1] == "item":
+            item = {"id": state.get("snapshot_id", "toy-id") if action == "get" else "toy-id",
+                    "type": 1, "name": "Bot Catalog", "login": {
                 "username": "bot@example.test", "password": state["password"],
                 "uris": [{"uri": state["uri"], "match": 0}] if state["uri"] else [],
-                "totp": "toy-seed" if state["otp"] else None}}
-            stdout, returncode = json.dumps([item]), 0
+                "totp": state["otp"]}}
+            if action == "get":
+                item["deletedDate"] = state.get("snapshot_deleted_at")
+            stdout, returncode = json.dumps(item if action == "get" else [item]), 0
         else:
             stdout, returncode = ("123456" if args[1] == "totp" else state["password"]), 0
         return subprocess.CompletedProcess(argv, returncode, stdout, "" if returncode == 0 else "toy CLI unavailable")
@@ -213,6 +217,36 @@ def test_page_navigation_after_origin_check_is_refused_at_in_page_write(bot_vaul
     result = json.loads(browser_vault_fill("bw:toy-id", task_id="fixture"))
     assert result["success"] is False and result["error_type"] == "origin_changed"
     assert len(writes) == 1  # unit page fixture simulates the real in-page guard's refusal
+
+
+@pytest.mark.parametrize("operation,expected", [("fill", "toy-site-one"), ("enter_code", "287082")])
+def test_headless_write_uses_only_the_checked_item_snapshot(bot_vault, monkeypatch, operation, expected):
+    import time
+    from tools import browser_vault_tool as browser
+
+    _cfg, _state, events, writes, _file, _unexpected = bot_vault
+    assert json.loads(browser.browser_vault_list())["items"]
+    if operation == "enter_code":
+        monkeypatch.setattr(time, "time", lambda: 59)  # RFC 6238 SHA1 vector, narrowed to six digits
+    before = len(events)
+    result = getattr(browser, f"browser_vault_{operation}")("bw:toy-id", task_id="fixture")
+    commands = [e["command"] for e in events[before:] if e["action"] != "status"]
+    assert commands == [("sync",), ("list", "items"), ("sync",), ("get", "item", "toy-id")]
+    assert json.loads(result)["success"] and any(expected in script for script in writes)
+    assert expected not in result
+
+
+@pytest.mark.parametrize("record_change", [{"snapshot_id": "not-the-requested-item"},
+                                            {"snapshot_deleted_at": "2026-01-01T00:00:00Z"}],
+                         ids=["wrong-id", "deleted"])
+def test_headless_fill_refuses_an_unusable_item_snapshot(bot_vault, record_change):
+    from tools import browser_vault_tool as browser
+
+    _cfg, state, _events, writes, _file, _unexpected = bot_vault
+    assert json.loads(browser.browser_vault_list())["items"]
+    state.update(record_change)
+    result = json.loads(browser.browser_vault_fill("bw:toy-id", task_id="fixture"))
+    assert result.get("error_type") == "origin_mismatch" and not writes
 
 
 def test_unattended_bot_does_not_offer_a_duplicate_local_save(bot_vault):
