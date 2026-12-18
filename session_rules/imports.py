@@ -25,6 +25,8 @@ __all__ = [
     "IMPORT_MESSAGE_JSON_FIELDS",
     "IMPORT_MESSAGE_TEXT_FIELDS",
     "IMPORT_SESSION_TEXT_FIELDS",
+    "IMPORT_RECALL_FIELDS",
+    "normalize_recall_fields",
     "validate_import_payload",
 ]
 
@@ -166,10 +168,30 @@ def _validate_import_message_content(content: Any, message_path: str) -> None:
         raise ValueError(f"{message_path}.content must be a string, list, object, finite number, or null")
 
 
+_RECALL_COUNTERS = (
+    "auto_recall_attempt_count", "auto_recall_success_count", "auto_recall_failure_count",
+    "auto_recall_total_latency_ms",
+)
+_RECALL_EXTREMA = ("auto_recall_min_latency_ms", "auto_recall_max_latency_ms")
+IMPORT_RECALL_FIELDS = _RECALL_COUNTERS + _RECALL_EXTREMA
+
+
+def normalize_recall_fields(session: dict[str, Any]) -> None:
+    """Fill legacy defaults on the normalized copy, before either backend stages writes."""
+    for field in IMPORT_RECALL_FIELDS:
+        nullable = field in _RECALL_EXTREMA
+        value = session.setdefault(field, None if nullable else 0)
+        if nullable and value is None:
+            continue
+        if type(value) is not int or not 0 <= value <= IMPORT_INT_MAX:
+            raise ValueError(f"session.{field} must be a non-negative signed 64-bit integer")
+
+
 def _normalize_import_session(raw: dict[str, Any], session_id: str, messages: list) -> dict[str, Any]:
     """Type-check one payload session + its messages; raises ValueError."""
     clean_session = dict(raw)
     clean_session["id"] = session_id
+    normalize_recall_fields(clean_session)
     clean_session["model_config"] = _import_json_object_or_none(clean_session.get("model_config"), "model_config")
     for field in ("parent_session_id", *IMPORT_SESSION_TEXT_FIELDS):
         clean_session[field] = _import_text_or_none(clean_session.get(field), field)

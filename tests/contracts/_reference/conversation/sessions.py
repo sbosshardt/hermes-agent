@@ -304,6 +304,12 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
             # The store keeps the pin content-addressed; only a joined read resolves the hash to its text.
             tool_names=pin if resolve_tool_pin or pin is None else hashlib.sha256(pin.encode("utf-8")).hexdigest(),
             project_id=row.get("project_id"),
+            auto_recall_attempt_count=row.get("auto_recall_attempt_count", 0),
+            auto_recall_success_count=row.get("auto_recall_success_count", 0),
+            auto_recall_failure_count=row.get("auto_recall_failure_count", 0),
+            auto_recall_total_latency_ms=row.get("auto_recall_total_latency_ms", 0),
+            auto_recall_min_latency_ms=row.get("auto_recall_min_latency_ms"),
+            auto_recall_max_latency_ms=row.get("auto_recall_max_latency_ms"),
             **self._owned_columns(scope, row["session_id"]),
         )
 

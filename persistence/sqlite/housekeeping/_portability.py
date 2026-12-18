@@ -22,6 +22,7 @@ from persistence.housekeeping.maintenance import (
     IMPORT_MAX_TOTAL_MESSAGES, ForeignImportResult, ForeignOrigin, ForeignTurn, ImportResult, SessionExport,
     SessionExportRow, SessionLineageExport,
 )
+from session_rules.imports import IMPORT_RECALL_FIELDS, normalize_recall_fields
 from session_rules.session_ids import new_session_id
 from utils import safe_json_loads
 
@@ -60,7 +61,9 @@ _IMPORT_SESSION_INSERT_SQL = """INSERT INTO sessions (
                            billing_provider, billing_base_url, billing_mode,
                            estimated_cost_usd, actual_cost_usd, cost_status, cost_source,
                            pricing_version, title, api_call_count, archived, auto_archived, pinned, hidden,
-                           project_id
+                           project_id,
+                           auto_recall_attempt_count, auto_recall_success_count, auto_recall_failure_count,
+                           auto_recall_total_latency_ms, auto_recall_min_latency_ms, auto_recall_max_latency_ms
                        )
                        VALUES (
                            :id, :source, :user_id, :model, :model_config,
@@ -72,7 +75,9 @@ _IMPORT_SESSION_INSERT_SQL = """INSERT INTO sessions (
                            :estimated_cost_usd, :actual_cost_usd, :cost_status,
                            :cost_source, :pricing_version, :title,
                            :api_call_count, :archived, :auto_archived, :pinned, :hidden,
-                           :project_id
+                           :project_id,
+                           :auto_recall_attempt_count, :auto_recall_success_count, :auto_recall_failure_count,
+                           :auto_recall_total_latency_ms, :auto_recall_min_latency_ms, :auto_recall_max_latency_ms
                        )"""
 # Columns copied verbatim from the payload; typed columns are converted below.
 _IMPORT_PASSTHROUGH_COLS = (
@@ -264,6 +269,7 @@ def _normalize_import_session(raw: dict[str, Any], session_id: str, messages: li
     """Type-check one payload session + its messages; raises ValueError."""
     clean_session = dict(raw)
     clean_session["id"] = session_id
+    normalize_recall_fields(clean_session)
     clean_session["model_config"] = _import_json_object_or_none(clean_session.get("model_config"), "model_config")
     for field in ("parent_session_id", *_IMPORT_SESSION_TEXT_FIELDS):
         clean_session[field] = _import_text_or_none(clean_session.get(field), field)
@@ -369,6 +375,7 @@ def _import_session_row(holder, conn, raw: dict[str, Any], messages: list[dict[s
         "started_at": time.time() if started_at is None else started_at, "project_id": project_id,
         **{col: 1 if _coerce_or(raw.get(col), int, 0) else 0 for col in _IMPORT_FLAG_COLS},
         **{col: raw.get(col) for col in _IMPORT_PASSTHROUGH_COLS},
+        **{col: raw[col] for col in IMPORT_RECALL_FIELDS},
         **{col: _import_float_or_finite(raw.get(col), col) for col in _IMPORT_FLOAT_COLS},
         **{col: _import_int_or_bounded(raw.get(col), col, 0) for col in _IMPORT_INT_COLS},
     }
