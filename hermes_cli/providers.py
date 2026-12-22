@@ -457,7 +457,7 @@ def host_mandated_api_mode(base_url: str = "") -> Optional[str]:
     return None
 
 
-def nous_api_mode(model: str = "") -> str:
+def nous_api_mode(model: str = "", *, config=None) -> str:
     """Wire protocol for a Nous Portal model. Portal serves its ``anthropic/*`` catalog on a native
     Messages route alongside OpenAI-compatible chat/completions for everything else.
 
@@ -473,16 +473,18 @@ def nous_api_mode(model: str = "") -> str:
     if str(model or "").strip().lower().startswith("anthropic/"):
         # ``auto`` starts on chat too: it is safe on every upstream, and ``agent/nous_wire.py``
         # promotes the session to native from the first response when the upstream allows it.
-        return "anthropic_messages" if _nous_anthropic_wire() == "native" else "chat_completions"
+        wire = _nous_anthropic_wire() if config is None else _nous_anthropic_wire(config=config)
+        return "anthropic_messages" if wire == "native" else "chat_completions"
     return "chat_completions"
 
 
-def _nous_anthropic_wire() -> str:
+def _nous_anthropic_wire(*, config=None) -> str:
     """``nous.anthropic_wire``: ``"chat"`` (default), ``"native"``, or ``"auto"`` (chat, then per-session
     promotion decided from the first response; see ``agent/nous_wire.py``). Anything else reads as ``chat``."""
     try:
         from hermes_cli.config import load_config_readonly
-        value = str(((load_config_readonly().get("nous") or {}).get("anthropic_wire")) or "chat").strip().lower()
+        config = load_config_readonly() if config is None else config
+        value = str(((config.get("nous") or {}).get("anthropic_wire")) or "chat").strip().lower()
     except Exception:
         return "chat"
     return value if value in ("native", "auto") else "chat"

@@ -224,10 +224,12 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
 
 
 def settle_session_input(holder, *, epoch: int, admission_id: str, generation: int, outcome: str,
-                         result: Mapping[str, Any] | None = None, _transfers=None, boundary=None) -> dict:
+                         result: Mapping[str, Any] | None = None, _transfers=None, boundary=None,
+                         unadopted_reservation=None, check_unadopted=None) -> dict:
     """``boundary`` (a ``TurnBoundary``) closes the turn on its current transcript in this same write, before the
     result and the terminal status are stored; raising rolls the settlement back."""
-    if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
+    if (outcome not in ('completed', 'interrupted', 'rejected', 'failed')
+            or (check_unadopted is not None and unadopted_reservation is None)):
         raise AuthorityRefusal('invalid_params')
     def write(conn):
         _epoch(conn, epoch)
@@ -237,6 +239,16 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
                 or type(generation) is not int or row['generation'] != generation
                 or session['runtime_generation'] != generation):
             raise AuthorityRefusal('stale_generation')
+        if unadopted_reservation is not None:
+            execution, physical, digest = unadopted_reservation
+            if (outcome != 'failed' or execution != 'admission-worker:' + admission_id
+                    or physical not in {row['target_session_id'], *json.loads(row['lineage_json'])[-1:]}
+                    or conn.execute("SELECT 1 FROM worker_executions WHERE execution_id=? AND session_id=? "
+                        "AND owner_epoch=? AND generation=? AND kind='compute' AND status='registered' "
+                        "AND adoption_digest=?", (execution, physical, epoch, generation, digest)).fetchone() is None):
+                raise AuthorityRefusal('stale_generation')
+            if check_unadopted is not None:
+                check_unadopted()
         _retire_admission_workers(conn, row, epoch)
         if boundary is not None:
             close_discarded_turn(holder, conn, row, boundary.notice, replace_after=boundary.replace_after,

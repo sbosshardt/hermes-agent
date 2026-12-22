@@ -2452,10 +2452,15 @@ def reclaim_task(
     if row["status"] != "running" and row["claim_lock"] is None:
         # Nothing to reclaim — already ready / blocked / done.
         return False
+    from hermes_cli.kanban_owner_recovery import preadopt_reclaim_deferred
+    if preadopt_reclaim_deferred(conn, task_id):
+        return False  # a committed refusal is not an operator reset of the retry budget
     prev_lock = row["claim_lock"]
     termination = _terminate_reclaimed_worker(
         row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"])
     with write_txn(conn):
+        if preadopt_reclaim_deferred(conn, task_id):
+            return False
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
             "UPDATE tasks SET status = ?, claim_lock = NULL, "

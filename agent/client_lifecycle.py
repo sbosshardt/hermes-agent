@@ -13,7 +13,7 @@ from typing import Any, Optional
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
 from hermes_cli.auth_constants import _decode_jwt_claims
 from hermes_cli.timeouts import get_provider_request_timeout
-from utils import base_url_host_matches, env_float
+from utils import base_url_host_matches, env_float, same_base_url_origin
 
 logger = logging.getLogger("run_agent")  # origin module's logger name: log records / caplog filters unchanged
 _QWEN_CODE_VERSION = "0.14.1"  # Qwen Portal mimics the QwenCode CLI
@@ -41,6 +41,12 @@ def _qwen_portal_headers() -> dict:
 def xai_default_headers() -> dict:
     from hermes_cli.version_info import hermes_user_agent
     return {"User-Agent": hermes_user_agent("Hermes-Agent")}
+
+
+def _prepared_messages_accepts_origin(agent, base_url: str) -> bool:
+    # Configured headers can contain credentials. A refresh is not a new route selection.
+    return (getattr(agent, "_prepared_anthropic_headers", None) is None
+            or same_base_url_origin(getattr(agent, "_anthropic_base_url", "") or "", base_url))
 
 
 # Route-specific default headers; first host match wins (order preserved from the original chain).
@@ -521,6 +527,7 @@ class ClientLifecycleMixin:
             return primary_client
         with self._openai_client_lock():
             request_kwargs = dict(self._client_kwargs)
+            prepared_http = getattr(self, "_prepared_fallback_http", False) is True
         # No SDK retry loop: the outer loop owns retries/rotation/fallback, and SDK retries stretch a hung
         # request ~3x past our stale detector.
         request_kwargs["max_retries"] = 0
@@ -532,7 +539,7 @@ class ClientLifecycleMixin:
                                          api_key=str(request_kwargs.get("api_key", "") or ""), has_images=True)
             if image_headers:
                 request_kwargs["default_headers"] = {**(request_kwargs.get("default_headers") or {}), **image_headers}
-        cached, stale = self._checkout_request_slot(_OPENAI_SLOT, request_kwargs)
+        cached, stale = self._checkout_request_slot(_OPENAI_SLOT, (prepared_http, request_kwargs))
         if cached is not None:
             return cached
         if stale is not None:
@@ -540,7 +547,7 @@ class ClientLifecycleMixin:
         client = self._create_openai_client(request_kwargs, reason=reason, shared=False)
         # Snapshot nested dicts (default_headers) so an aliased inner object can't mutate the cache key.
         snapshot = {k: dict(v) if isinstance(v, dict) else v for k, v in request_kwargs.items()}
-        self._store_request_slot(_OPENAI_SLOT, client, snapshot)
+        self._store_request_slot(_OPENAI_SLOT, client, (prepared_http, snapshot))
         return client
 
     def _close_request_openai_client(self, client: Any, *, reason: str) -> None:
@@ -563,7 +570,7 @@ class ClientLifecycleMixin:
         self._abort_request_slot_client(_OPENAI_SLOT, client, reason=reason)
 
     def _request_anthropic_client_key(self) -> tuple:
-        """Cache key over everything forcing a fresh client: credential, base URL/region, timeout, 1M-beta flag, provider."""
+        """Cache key for the credential, destination, timeout, 1M beta, provider and prepared headers."""
         if getattr(self, "provider", None) == "bedrock":
             return ("bedrock", getattr(self, "_bedrock_region", "us-east-1") or "us-east-1",
                     get_provider_request_timeout(self.provider, self.model))
@@ -571,6 +578,7 @@ class ClientLifecycleMixin:
             "direct", self._anthropic_api_key, getattr(self, "_anthropic_base_url", None),
             get_provider_request_timeout(self.provider, self.model), bool(getattr(self, "_oauth_1m_beta_disabled", False)),
             getattr(self, "provider", None), getattr(self, "requested_provider", None),
+            getattr(self, "_prepared_anthropic_headers", None),
         )
 
     def _build_direct_anthropic_client(self, token: str, base_url: Any) -> Any:
@@ -578,8 +586,10 @@ class ClientLifecycleMixin:
         from agent.anthropic_adapter import build_anthropic_client
         # Only a named route passes its name (it binds that entry's extra_headers); a bare route stays URL-matched.
         named = {"requested_provider": rp} if (rp := getattr(self, "requested_provider", None)) else {}
+        headers = getattr(self, "_prepared_anthropic_headers", None)
+        bound = {"configured_headers": dict(headers)} if headers is not None else {}
         return build_anthropic_client(token, base_url, timeout=get_provider_request_timeout(self.provider, self.model),
-                                      provider=self.provider, **named)
+                                      provider=self.provider, **named, **bound)
 
     def _anthropic_oauth_flag(self, token: str) -> bool:
         """OAuth flag only on native Anthropic routes; third-party Anthropic-protocol endpoints must not trip OAuth paths."""
@@ -590,8 +600,11 @@ class ClientLifecycleMixin:
         from agent.anthropic_adapter import build_anthropic_bedrock_client, build_anthropic_client
         if key[0] == "bedrock":
             return build_anthropic_bedrock_client(key[1], timeout=key[2])
-        return build_anthropic_client(key[1], key[2], timeout=key[3], drop_context_1m_beta=key[4], provider=key[5],
-                                      requested_provider=key[6])
+        _, token, base_url, timeout, drop_beta, provider, requested_provider, headers = key
+        # None means live lookup; an empty tuple is a prepared route authorizing no configured headers.
+        bound = {"configured_headers": dict(headers)} if headers is not None else {}
+        return build_anthropic_client(token, base_url, timeout=timeout, drop_context_1m_beta=drop_beta,
+                                      provider=provider, requested_provider=requested_provider, **bound)
 
     def _create_request_anthropic_client(self, *, reason: str) -> Any:
         """Build (or reuse) a request-local Anthropic client for one in-flight call.
@@ -737,6 +750,8 @@ class ClientLifecycleMixin:
                 )
                 return False
         if self.api_mode == "anthropic_messages":
+            if not _prepared_messages_accepts_origin(self, base_url):
+                return False
             from agent.route_verdicts import reset_route_verdicts_if_moved
             prior_base_url = self.base_url
             self.api_key, self.base_url = api_key.strip(), base_url.strip().rstrip("/")
@@ -1194,6 +1209,8 @@ class ClientLifecycleMixin:
             runtime_base = normalize_actual_base_url(runtime_base)
         stripped_base = runtime_base.rstrip("/") if isinstance(runtime_base, str) else runtime_base
         # Refuse BEFORE any state changes below: a refused swap must leave the agent exactly as it was.
+        if self.api_mode == "anthropic_messages" and not _prepared_messages_accepts_origin(self, stripped_base):
+            return False
         from hermes_cli.anon_auth import route_can_serve_model
         if not route_can_serve_model(getattr(self, "provider", None), stripped_base, getattr(self, "model", None)):
             logger.info("Credential %s skipped: its route cannot serve model %s", getattr(entry, "id", "?"), self.model)

@@ -692,6 +692,8 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     agent._reasoning_echo_flag = rt.get("reasoning_echo_flag", False)
     agent.request_overrides = dict(rt.get("request_overrides") or {})
     agent._client_kwargs = dict(rt["client_kwargs"])
+    agent._prepared_fallback_http = rt.get("prepared_http") is True
+    agent._prepared_anthropic_headers = rt.get("prepared_anthropic_headers")
 
 
 def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
@@ -699,9 +701,11 @@ def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     from agent.anthropic_adapter import build_anthropic_client
     agent._anthropic_api_key = rt["anthropic_api_key"]
     agent._anthropic_base_url = rt["anthropic_base_url"]
+    bound = ({"configured_headers": dict(rt["prepared_anthropic_headers"])}
+             if "prepared_anthropic_headers" in rt else {})
     agent._anthropic_client = build_anthropic_client(
         rt["anthropic_api_key"], rt["anthropic_base_url"], requested_provider=agent.requested_provider,
-        timeout=get_provider_request_timeout(agent.provider, agent.model), provider=agent.provider,
+        timeout=get_provider_request_timeout(agent.provider, agent.model), provider=agent.provider, **bound,
     )
     agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
     agent.client = None
@@ -1478,6 +1482,8 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         _validate_proxy_env_urls,
     )
     from agent.ssl_verify import resolve_httpx_verify
+    # Binding is a property of the active route, not of the individual caller rebuilding it.
+    prepared_http = getattr(agent, "_prepared_fallback_http", False) is True
     # Treat client_kwargs as read-only: callers pass agent._client_kwargs, and in-place mutation
     # leaks into later requests (a torn-down httpx transport got reused).
     # Callers pass agent._client_kwargs (or shallow copies of it) in; any in-place mutation leaks back into
@@ -1492,7 +1498,7 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     try:
         from providers import get_provider_profile
 
-        profile = get_provider_profile(getattr(agent, "provider", ""))
+        profile = None if prepared_http else get_provider_profile(getattr(agent, "provider", ""))
         if profile is not None:
             for key, value in profile.build_client_kwargs_extras(
                 base_url=client_kwargs.get("base_url", "")
@@ -1523,7 +1529,8 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # before the built-in ladder so a profile registered from ~/.hermes/plugins/ or a pip entry
     # point can ship a transport without editing this function (what makes an out-of-tree ACP
     # provider possible). None (the default) falls through, so existing providers are unaffected.
-    provider_client = _provider_supplied_client(agent, client_kwargs)
+    # The worker's pre-adoption binding already rejected plugin factories for this client.
+    provider_client = None if prepared_http else _provider_supplied_client(agent, client_kwargs)
     if provider_client is not None:
         _ra().logger.info(
             "%s client created from provider profile (%s, shared=%s) %s",
@@ -1616,6 +1623,7 @@ _SWITCH_SNAPSHOT_FIELDS = (
     "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
     "_config_context_length", "_reasoning_echo_flag", "runtime_capabilities",
     "_credential_pool", "_credential_pool_entry_id", *ROUTE_VERDICT_FIELDS,
+    "_prepared_fallback_http", "_prepared_anthropic_headers",
 )
 _MISSING = object()
 
@@ -1771,6 +1779,8 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
             "refusing to keep the previous provider's endpoint"
         )
     agent.api_mode = api_mode
+    agent._prepared_fallback_http = False
+    agent._prepared_anthropic_headers = None
     # New api_mode may need a different transport.
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()

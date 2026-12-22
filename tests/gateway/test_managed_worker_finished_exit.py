@@ -21,6 +21,7 @@ send({'type': 'hello', 'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p
 for line in sys.stdin.buffer:
     frame = json.loads(line)
     if 'version' in frame:
+        send({'type': 'ready', 'pid': me.pid})
         send({'type': 'result', 'result': {'final_response': 'FINISHED_ANSWER', 'model': 'm', 'failure_reason': 'billing',
               'billing_block': {'provider': 'custom', 'provider_label': 'Custom', 'model': 'm', 'billing_url': None,
                                 'is_nous': False, 'message': 'Add credits'}}})

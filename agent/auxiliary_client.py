@@ -885,13 +885,13 @@ _OR_HEADERS_BASE = {
 }
 
 
-def _apply_user_default_headers(headers: dict | None) -> dict | None:
+def _apply_user_default_headers(headers: dict | None, *, config=None) -> dict | None:
     """Merge user ``model.default_headers`` onto resolved headers (user wins; ``model.extra_headers``
     alias wins over both). Mirrors ``AIAgent._apply_user_default_headers`` so a custom endpoint behind a
     WAF rejecting ``User-Agent`` / ``X-Stainless-*`` works for aux calls. SECURITY: never log values."""
     try:
         from hermes_cli.config import cfg_get, load_config
-        _cfg = load_config()
+        _cfg = load_config() if config is None else config
         user_headers = cfg_get(_cfg, "model", "default_headers")
         alias_headers = cfg_get(_cfg, "model", "extra_headers")
         if isinstance(alias_headers, dict) and alias_headers:
@@ -2166,7 +2166,7 @@ def _route_client_headers(base_url: str, provider: str, *, is_vision: bool = Fal
 
 
 def _endpoint_default_headers(
-    base_url: str, provider: str, *, is_vision: bool = False, xai: bool = False,
+    base_url: str, provider: str, *, is_vision: bool = False, xai: bool = False, user_headers: bool = True,
 ) -> Optional[dict]:
     """Provider-specific client headers by endpoint host, merged with user ``model.default_headers``.
 
@@ -2183,7 +2183,7 @@ def _endpoint_default_headers(
         headers = {"User-Agent": hermes_user_agent("Hermes-Agent")}
     else:
         headers = _profile_default_headers(provider) or {}
-    return _apply_user_default_headers(headers or None) or None
+    return (_apply_user_default_headers(headers or None) if user_headers else headers) or None
 
 
 def _profile_default_headers(provider: str) -> Optional[dict]:
@@ -2236,8 +2236,17 @@ def _warn_paid_lane_once(model: str) -> None:
     )
 
 
-def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None, model: str | None = None,
-                    explicit_base_url: Optional[str] = None) -> tuple[Optional[OpenAI], Optional[str]]:
+def _select_openrouter_route(explicit_api_key: Optional[str | Callable[[], str]] = None, model: str | None = None,
+                    explicit_base_url: Optional[str] = None, *, authoritative: bool = False,
+                    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    from utils import same_base_url_origin
+
+    def check_override(credential_base):
+        if (authoritative and override_url and not explicit_api_key
+                and not same_base_url_origin(credential_base, override_url)):
+            from agent.managed_route import require_worker_mode
+            require_worker_mode(None)
+
     free_only, cfg_model = _aux_openrouter_settings()
     or_model = model or cfg_model
     if free_only and not _is_free_model(or_model):
@@ -2257,11 +2266,11 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None, 
     if pool_present:
         or_key = explicit_api_key or _pool_runtime_api_key(entry)
         if or_key:
-            base_url = override_url or _pool_runtime_base_url(entry, OPENROUTER_BASE_URL) or OPENROUTER_BASE_URL
+            credential_base = _pool_runtime_base_url(entry, OPENROUTER_BASE_URL) or OPENROUTER_BASE_URL
+            check_override(credential_base)
+            base_url = override_url or credential_base
             logger.debug("Auxiliary client: OpenRouter via pool")
-            return _create_openai_client(
-                api_key=or_key, base_url=base_url, default_headers=build_or_headers()
-            ), or_model
+            return {"api_key": or_key, "base_url": base_url}, or_model
         # Exhausted pool: fall through to OPENROUTER_API_KEY rather than fail.
         logger.debug("Auxiliary client: OpenRouter pool exhausted, trying OPENROUTER_API_KEY")
     or_key = explicit_api_key or _scoped_key_env("OPENROUTER_API_KEY")
@@ -2269,10 +2278,17 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None, 
         _mark_provider_unhealthy(
             "openrouter", ttl=60, reason=_describe_openrouter_unavailable(or_model), level=logging.DEBUG)
         return None, None
+    check_override(OPENROUTER_BASE_URL)
     logger.debug("Auxiliary client: OpenRouter")
-    return _create_openai_client(
-        api_key=or_key, base_url=override_url or OPENROUTER_BASE_URL, default_headers=build_or_headers()
-    ), or_model
+    return {"api_key": or_key, "base_url": override_url or OPENROUTER_BASE_URL}, or_model
+
+
+def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None, model: str | None = None,
+                    explicit_base_url: Optional[str] = None) -> tuple[Optional[OpenAI], Optional[str]]:
+    kwargs, selected = _select_openrouter_route(explicit_api_key, model, explicit_base_url)
+    if kwargs is None:
+        return None, None
+    return _create_openai_client(**kwargs, default_headers=build_or_headers()), selected
 
 
 def _describe_openrouter_unavailable(model: str | None = None) -> str:
@@ -2295,13 +2311,14 @@ def _describe_openrouter_unavailable(model: str | None = None) -> str:
     return "no usable OpenRouter credentials found"
 
 
-def _try_nous(vision: bool = False) -> tuple[Optional[OpenAI], Optional[str]]:
+def _select_nous_route() -> Optional[tuple[str, str]]:
+    """Portal credential/endpoint selection shared with init fallback, without a client."""
     nous = _read_nous_auth()
     runtime = _resolve_nous_runtime_api(force_refresh=False)
     if runtime is None and not nous:
         logger.debug("Auxiliary Nous client unavailable: no Nous authentication found (run: hermes auth).")
         _mark_provider_unhealthy("nous", ttl=60, reason="no Nous authentication found", level=logging.DEBUG)
-        return None, None
+        return None
     if runtime is None and nous:
         logger.debug("Auxiliary Nous: runtime JWT refresh failed; checking stored auth.json token.")
     if runtime is not None:
@@ -2314,7 +2331,7 @@ def _try_nous(vision: bool = False) -> tuple[Optional[OpenAI], Optional[str]]:
                 "(run: hermes auth add nous)."
             )
             _mark_provider_unhealthy("nous", ttl=60, reason="no usable Nous inference JWT", level=logging.DEBUG)
-            return None, None
+            return None
         base_url = str(
             (nous or {}).get("inference_base_url") or _scoped_key_env("NOUS_INFERENCE_BASE_URL") or _NOUS_DEFAULT_BASE_URL
         ).rstrip("/")
@@ -2331,7 +2348,15 @@ def _try_nous(vision: bool = False) -> tuple[Optional[OpenAI], Optional[str]]:
             _mark_provider_unhealthy(
                 "nous", ttl=min(remaining, 60.0) if anonymous else remaining,
                 reason="Nous Portal rate-limited", level=logging.INFO)
-            return None, None
+            return None
+    return api_key, base_url
+
+
+def _try_nous(vision: bool = False) -> tuple[Optional[OpenAI], Optional[str]]:
+    selected = _select_nous_route()
+    if selected is None:
+        return None, None
+    api_key, base_url = selected
     lane = "vision" if vision else "text"
     # The free tier's host serves exactly one model, for every lane: asking it for the Portal's
     # recommended aux model is a guaranteed 429 ``model_not_free``. Pin the route's model instead.
@@ -2440,7 +2465,7 @@ def _read_main_model_for_aux() -> str:
     return model
 
 
-def _read_main_api_key_if_same_origin(aux_base_url: str) -> str | Callable[[], str]:
+def _read_main_api_key_if_same_origin(aux_base_url: str, *, config=None) -> str | Callable[[], str]:
     """Main api_key only when *aux_base_url* has the main base_url's exact origin.
 
     Unconditional inheritance would leak the credential to any misconfigured host; mismatch keeps ``no-key-required`` → 401.
@@ -2454,6 +2479,11 @@ def _read_main_api_key_if_same_origin(aux_base_url: str) -> str | Callable[[], s
     aux_origin = base_url_origin(aux_base_url)
     if not aux_origin[1]:
         return ""
+    if config is not None:
+        model = config.get("model")
+        if not isinstance(model, dict) or aux_origin != base_url_origin(model.get("base_url", "")):
+            return ""
+        return _normalize_api_key(model.get("api_key"))
     live = _normalize_main_runtime(None)
     if live.get("base_url") or live.get("api_key"):
         if aux_origin != base_url_origin(live.get("base_url", "")):
@@ -4806,6 +4836,34 @@ def _resolve_xai_oauth_branch(req: _ResolveRequest) -> _ResolveResult:
                           "OAuth token found (run: hermes model -> xAI Grok OAuth — SuperGrok / Premium+)")
 
 
+def _select_explicit_custom_route(req: _ResolveRequest, *, config=None):
+    """Resolve an explicitly addressed custom endpoint before wrapping its HTTP client."""
+    custom_base = _to_openai_base_url(req.explicit_base_url).strip()
+    # Ollama/vLLM/llama.cpp serve the OpenAI surface under /v1; a bare host posts to the
+    # native API and 404s (#106010). Only the alias group gets the tail — ``custom`` is verbatim.
+    if req.original_provider in _LOCAL_SERVER_ALIASES and not urlparse(custom_base).path.strip("/"):
+        parsed = urlparse(custom_base)
+        custom_base = urlunparse(parsed._replace(path="/v1"))
+    if req.original_provider in _LOCAL_SERVER_ALIASES:
+        # SECURITY: a local-server alias never borrows OPENAI_API_KEY or the main key —
+        # the alias means "this is my own server"; sending an OpenAI secret to whatever
+        # host base_url names is never intended. Explicit api_key or the placeholder only.
+        custom_key = _normalize_api_key(req.explicit_api_key) or "no-key-required"
+    else:
+        # Only THIS route's credentials (main same-origin, owning providers: entry) beat env keys (#145452).
+        from hermes_cli.runtime_provider import openai_env_key_authoritative_for  # SECURITY #91308: gated as main
+        paired = any(openai_env_key_authoritative_for(u, _scoped_key_env("OPENAI_BASE_URL"))  # requested URL too:
+                     for u in (req.explicit_base_url, custom_base))  # _to_openai_base_url rewrites its path
+        owner = req.original_provider or req.provider
+        scope = {} if config is None else {"config": config}
+        custom_key = (_normalize_api_key(req.explicit_api_key) or _read_main_api_key_if_same_origin(custom_base, **scope)
+                      or declared_custom_key_for_base_url(req.explicit_base_url, owner, **scope)
+                      or declared_custom_key_for_base_url(custom_base, owner, **scope)
+                      or (_scoped_key_env("OPENAI_API_KEY") if paired else "")
+                      or "no-key-required")  # local servers don't need auth
+    return custom_base, custom_key
+
+
 def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
     """Custom endpoint (OPENAI_BASE_URL + OPENAI_API_KEY)."""
     provider, model, main_runtime = req.provider, req.model, req.main_runtime
@@ -4814,28 +4872,9 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
     # /anthropic/chat/completions). Empty means "use custom_base".
     custom_base = custom_key = wrap_base = route_name = ""
     if req.explicit_base_url:
-        custom_base = _to_openai_base_url(req.explicit_base_url).strip()
-        # Ollama/vLLM/llama.cpp serve the OpenAI surface under /v1; a bare host posts to the
-        # native API and 404s (#106010). Only the alias group gets the tail — ``custom`` is verbatim.
-        if req.original_provider in _LOCAL_SERVER_ALIASES and not urlparse(custom_base).path.strip("/"):
-            custom_base = custom_base.rstrip("/") + "/v1"
+        custom_base, custom_key = _select_explicit_custom_route(req)
         if req.api_mode == "anthropic_messages":
             wrap_base = (req.explicit_base_url or "").strip().rstrip("/")
-        if req.original_provider in _LOCAL_SERVER_ALIASES:
-            # SECURITY: a local-server alias never borrows OPENAI_API_KEY or the main key —
-            # the alias means "this is my own server"; sending an OpenAI secret to whatever
-            # host base_url names is never intended. Explicit api_key or the placeholder only.
-            custom_key = _normalize_api_key(req.explicit_api_key) or "no-key-required"
-        else:
-            # Only THIS route's credentials (main same-origin, owning providers: entry) beat env keys (#145452).
-            from hermes_cli.runtime_provider import openai_env_key_authoritative_for  # SECURITY #91308: gated as main
-            paired = any(openai_env_key_authoritative_for(u, _scoped_key_env("OPENAI_BASE_URL"))  # requested URL too:
-                         for u in (req.explicit_base_url, custom_base))  # _to_openai_base_url rewrites its path
-            custom_key = (_normalize_api_key(req.explicit_api_key) or _read_main_api_key_if_same_origin(custom_base)
-                          or declared_custom_key_for_base_url(req.explicit_base_url, req.original_provider or provider)
-                          or declared_custom_key_for_base_url(custom_base, req.original_provider or provider)
-                          or (_scoped_key_env("OPENAI_API_KEY") if paired else "")
-                          or "no-key-required")  # local servers don't need auth
         if not custom_base:
             logger.warning("resolve_provider_client: explicit custom endpoint requested but base_url is empty")
             return None, None
@@ -4895,24 +4934,41 @@ def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_he
     return _create_openai_client(api_key=custom_key, base_url=_clean_base, **_extra)
 
 
-def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResult]:
-    """Named custom provider (config.yaml providers dict / custom_providers list); None if no entry matches."""
+def _select_named_custom_route(req: _ResolveRequest, *, authoritative: bool = False):
+    """Select the named entry and its credentials before building either SDK client."""
     from hermes_cli.runtime_provider import _get_named_custom_provider
     provider = req.provider
+    lookup = _get_named_custom_provider
+    if authoritative:
+        from agent.managed_route import require_worker_mode
+        from hermes_cli.runtime_provider import load_config
+        from hermes_cli.runtime_provider_custom import worker_named_custom_entry
+
+        config = load_config()
+
+        def lookup(name):
+            return worker_named_custom_entry(name, config)
     # If the raw name is an alias (``kimi`` → ``kimi-coding``) and a custom_providers entry exists
     # under it, the custom entry wins over alias rewriting. Only for aliases, so entries matching a
     # canonical name (e.g. ``nous``) still defer to the built-in.
     custom_entry = None
     if req.original_provider and req.original_provider != provider:
-        custom_entry = _get_named_custom_provider(req.original_provider)
+        custom_entry = lookup(req.original_provider)
     if custom_entry is None:
-        custom_entry = _get_named_custom_provider(provider)
+        custom_entry = lookup(provider)
     if not custom_entry:
         return None
     # A per-task/explicit base_url or api_key composes OVER the named entry's defaults: the entry supplies
     # whatever the caller left blank, never replaces what the caller set (compression prompts carry
     # conversation history, so a silently swapped destination is a data-routing bug, not a nuisance).
     custom_base = (req.explicit_base_url or custom_entry.get("base_url") or "").strip()
+    if authoritative and req.explicit_base_url:
+        from utils import same_base_url_origin
+        if not same_base_url_origin(custom_base, custom_entry.get("base_url") or ""):
+            # Only an override's own explicit credential may cross the origin boundary.
+            if not _normalize_api_key(req.explicit_api_key):
+                require_worker_mode(None)
+            custom_entry = {**custom_entry, "extra_headers": {}}
     custom_key = _normalize_api_key(req.explicit_api_key) or _named_custom_api_key(
         custom_entry, provider, custom_base, req.model, _normalize_main_runtime(req.main_runtime).get("api_key"))
     if custom_key == "no-key-required":
@@ -4927,7 +4983,7 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
         entry_api_mode = "chat_completions"
     if not custom_base:
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
-        return None, None
+        return (None, None, None, None, {})
     from hermes_cli.config import normalize_extra_headers
     entry_headers = normalize_extra_headers(custom_entry.get("extra_headers"))
     final_model = _normalize_resolved_model(
@@ -4944,6 +5000,18 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     _oc_mode, _oc_base = opencode_transport(provider, final_model, custom_base)
     if _oc_mode:
         entry_api_mode, custom_base = _oc_mode, _oc_base
+    return custom_base, custom_key, final_model, entry_api_mode, entry_headers
+
+
+def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResult]:
+    """Named custom provider (config.yaml providers dict / custom_providers list)."""
+    selected = _select_named_custom_route(req)
+    if selected is None:
+        return None
+    custom_base, custom_key, final_model, entry_api_mode, entry_headers = selected
+    if not custom_base:
+        return None, None
+    provider = req.provider
     logger.debug("resolve_provider_client: named custom provider %r (%s, api_mode=%s)",
                  provider, final_model, entry_api_mode or "chat_completions")
     # anthropic_messages: route via AnthropicAuxiliaryClient (mirrors _try_custom_endpoint);

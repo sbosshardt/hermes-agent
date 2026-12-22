@@ -75,6 +75,7 @@ out = os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0)
 send = lambda f: out.write((json.dumps(f) + '\\n').encode())
 send({'type': 'hello', 'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]})
 for line in sys.stdin.buffer:
+    send({'type': 'ready', 'pid': me.pid})
     for i in range(20):
         send({'type': 'delta', 'text': str(i)})
     send({'type': 'bogus'})

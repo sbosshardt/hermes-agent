@@ -280,6 +280,7 @@ class AIAgent(
         capabilities: dict[str, bool] | None = None, cwd: str | None = None,
         side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
         tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+        _prepared_worker_route=None,
     ):
         """Forwarder — see ``agent.agent_init.init_agent`` (same keyword parameters, minus ``tool_delay``)."""
         init_kwargs = {k: v for k, v in locals().items() if k not in ("self", "tool_delay")}
@@ -671,28 +672,8 @@ class AIAgent(
 
     @staticmethod
     def _provider_model_requires_responses_api(model: str, *, provider: Optional[str] = None) -> bool:
-        """Return True when this provider/model pair should use Responses API."""
-        from hermes_cli.providers import is_actual_route
-        normalized_provider = (provider or "").strip().lower()
-        # Nous serves GPT-5.x via chat completions (its /v1/responses returns 404); generic custom endpoints
-        # may relay GPT-5 without full Responses semantics — only direct OpenAI/xAI URLs auto-upgrade.
-        if normalized_provider in ("nous", "custom") or is_actual_route(provider):
-            return False
-        # ACP facades expose the OpenAI-compatible chat.completions shape regardless of model
-        # family and have no ``responses`` attribute, so neither primary routing nor GPT-5
-        # fallback activation may upgrade them. Keyed on the profile's auth_type: every
-        # external-process provider, not one vendor's names.
-        from hermes_cli.runtime_provider_backends import _is_external_process_provider
-        if _is_external_process_provider(normalized_provider):
-            return False
-        # A provider serving several wires behind one endpoint decides per model (pure, no I/O).
-        from providers import get_provider_profile
-        profile = get_provider_profile(normalized_provider) if normalized_provider else None
-        from agent.provider_route_hooks import model_api_mode
-        derived = model_api_mode(profile, model) if profile is not None else None
-        if derived is not None:
-            return derived == "codex_responses"
-        return AIAgent._model_requires_responses_api(model)
+        from agent.route_mode import provider_model_requires_responses_api
+        return provider_model_requires_responses_api(model, provider=provider)
 
     def _max_tokens_param(self, value: int) -> dict:
         """``max_completion_tokens`` for newer OpenAI families (and Azure / provider routes declaring it),

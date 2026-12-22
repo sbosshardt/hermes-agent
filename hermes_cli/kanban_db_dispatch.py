@@ -1063,13 +1063,14 @@ def _classify_dead_worker_exit(
     violation / rate-limit requeue / crash) as under the gateway-embedded dispatcher. A worker
     that never reached its exit epilogue (killed, OOM) leaves no trailer and stays a plain crash.
     """
-    kind, code = _classify_worker_exit(pid)
     if exit_code is not None:
         kind, code = _exit_code_kind(int(exit_code))
-    elif kind == "unknown" and task_id:
-        logged = _worker_log_exit_code(task_id, board=board)
-        if logged is not None:
-            kind, code = _exit_code_kind(logged)
+    else:
+        kind, code = _classify_worker_exit(pid)
+        if kind == "unknown" and task_id:
+            logged = _worker_log_exit_code(task_id, board=board)
+            if logged is not None:
+                kind, code = _exit_code_kind(logged)
     if kind == "clean_exit":
         # rc=0 while still ``running``: usually the work succeeded and only the
         # paperwork was skipped; the corrective sentence reaches the retry
@@ -1126,6 +1127,7 @@ class _CrashSweep:
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
+    auto_blocked: list[str] = field(default_factory=list)
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
@@ -1136,32 +1138,44 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
-            "FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, claim_expires "
+            "FROM tasks WHERE status = 'running' AND (worker_pid IS NOT NULL OR current_run_id IS NOT NULL)"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import (
+            PreadoptReceiptUnreadable, _current_preadopt_exit_code, _owner_reclaim_blocked,
+            apply_attempt_note, managed_run_exit_code,
+        )
         for row in rows:
             lock = row["claim_lock"] or ""
-            if not lock.startswith(host_prefix):
-                continue
-            # Launch-window grace so a freshly-spawned worker isn't reclaimed
-            # before its PID is visible on /proc.
-            started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
-            if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
-                continue
-            if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
-                continue
-            # An ambiguous receipt holds the card while the attempt may still run; once nothing
-            # can be executing it (a dead bound interpreter, or a run that never bound one): crash.
-            if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
-                continue
-
-            pid = int(row["worker_pid"])
-            # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
-            exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            local_pid = lock.startswith(host_prefix) and row["worker_pid"] is not None
+            if local_pid:
+                # Preserve launch grace and the no-requeue-beside-a-live-submitter rule.
+                started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
+                if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
+                    continue
+                if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
+                    continue
+            else:
+                # Foreign PIDs tell us nothing. With no local handle, recover only an exact
+                # receipt and only once the board TTL has lapsed (no signalling or lease renewal).
+                expires = _kb._to_epoch(row["claim_expires"])
+                if not lock or expires is None or expires >= int(time.time()):
+                    continue
+            try:
+                receipt_exit = _current_preadopt_exit_code(conn, row["id"], strict=True)
+            except PreadoptReceiptUnreadable:
+                continue  # retry next tick without closing the run or charging a generic crash
+            pid = row["worker_pid"]
+            if receipt_exit is not None:
+                # The saved result, not process exit or a stale log, is authoritative here.
+                dead = _classify_dead_worker_exit(pid, lock, receipt_exit)
+            else:
+                if not local_pid or _owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
+                    continue
+                pid = int(pid)
+                exit_code = managed_run_exit_code(conn, row["id"], pid, lock, include_preadopt=False)
+                dead = _classify_dead_worker(pid, lock, exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -1169,7 +1183,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
+                "  AND worker_pid IS ? AND claim_lock IS ?",
                 (retry_status, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount != 1:
@@ -1205,7 +1219,16 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 sweep.rate_limited.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
-                sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+                if receipt_exit is None:
+                    sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+                elif _record_task_failure_locked(
+                    conn, row["id"], dead.error_text, outcome="crashed",
+                    force_trip=dead.terminal_provider,
+                    event_payload_extra={"pid": pid, "claimer": lock, **(
+                        {"terminal_provider": True} if dead.terminal_provider else {})},
+                ):
+                    # A restart cannot leave a 78 run closed but its provider unblocked.
+                    sweep.auto_blocked.append(row["id"])
     return sweep
 
 
@@ -1301,7 +1324,9 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    auto_blocked = sweep.auto_blocked
+    if sweep.crash_details:
+        auto_blocked.extend(_account_crashes(conn, sweep.crash_details))
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
@@ -1369,96 +1394,108 @@ def _record_task_failure(
     the breaker never trips; the card stays retryable and
     :func:`check_respawn_guard` spaces the retries.
     """
+    with _kb.write_txn(conn):
+        return _record_task_failure_locked(
+            conn, task_id, error, outcome=outcome, failure_limit=failure_limit,
+            force_trip=force_trip, release_claim=release_claim, end_run=end_run,
+            event_payload_extra=event_payload_extra, infrastructure=infrastructure,
+        )
+
+
+def _record_task_failure_locked(
+    conn, task_id, error, *, outcome, failure_limit=None, force_trip=False,
+    release_claim=False, end_run=False, event_payload_extra=None, infrastructure=False,
+) -> bool:
+    """Record failure accounting in the caller's board write transaction."""
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     error = error[:500]
-    with _kb.write_txn(conn):
-        row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id "
-            "FROM tasks WHERE id = ?", (task_id,),
-        ).fetchone()
-        if row is None:
-            return False
-        retry_status = (
-            _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
-            if release_claim
-            else ("review" if row["status"] == "review" else "ready")
-        )
-        failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
+    row = conn.execute(
+        "SELECT consecutive_failures, status, max_retries, current_run_id "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    retry_status = (
+        _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
+        if release_claim
+        else ("review" if row["status"] == "review" else "ready")
+    )
+    failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
 
-        # Per-task override wins over caller-supplied and default thresholds.
-        task_override = _kb._row_get(row, "max_retries")
-        if task_override is not None:
-            effective_limit, limit_source = int(task_override), "task"
-        else:
-            effective_limit, limit_source = int(failure_limit), "dispatcher"
+    # Per-task override wins over caller-supplied and default thresholds.
+    task_override = _kb._row_get(row, "max_retries")
+    if task_override is not None:
+        effective_limit, limit_source = int(task_override), "task"
+    else:
+        effective_limit, limit_source = int(failure_limit), "dispatcher"
 
-        if infrastructure or not (force_trip or failures >= effective_limit):
-            if release_claim:
-                # Spawn path: restore the claimed source phase + clear claim.
-                conn.execute(
-                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                    "consecutive_failures = ?, last_failure_error = ? "
-                    "WHERE id = ? AND status = 'running'",
-                    (retry_status, failures, error, task_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE tasks SET consecutive_failures = ?, "
-                    "last_failure_error = ? WHERE id = ?",
-                    (failures, error, task_id),
-                )
-            # Timeout/crash path's caller already emitted its own event.
-            if end_run:
-                detail = {"failures": failures, "retry_status": retry_status}
-                if infrastructure:
-                    detail["infrastructure"] = True
-                run_id = _kb._end_run(
-                    conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
-                )
-                _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
-            return False
-
-        # Spawn path (release_claim) is still running and also clears claim
-        # state; the timeout/crash path already did.
-        conn.execute(
-            "UPDATE tasks SET status = 'blocked', "
-            + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-               if release_claim else "")
-            + "consecutive_failures = ?, last_failure_error = ? "
-            "WHERE id = ? AND status IN ('running', 'ready', 'review')",
-            (failures, error, task_id),
-        )
-        payload = {
-            "failures": failures,
-            "effective_limit": effective_limit,
-            "limit_source": limit_source,
-            "error": error,
-            "trigger_outcome": outcome,
-            "retry_status": retry_status,
-        }
-        run_id = None
-        if end_run:
-            # Only the spawn path has an open run to close.
-            run_id = _kb._end_run(
-                conn, task_id, outcome="gave_up", status="gave_up", error=error,
-                metadata={
-                    "failures": failures,
-                    "trigger_outcome": outcome,
-                    "effective_limit": effective_limit,
-                    "limit_source": limit_source,
-                    "retry_status": retry_status,
-                },
+    if infrastructure or not (force_trip or failures >= effective_limit):
+        if release_claim:
+            # Spawn path: restore the claimed source phase + clear claim.
+            conn.execute(
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                "consecutive_failures = ?, last_failure_error = ? "
+                "WHERE id = ? AND status = 'running'",
+                (retry_status, failures, error, task_id),
             )
-        if force_trip:
-            # The caller applied its own bounded policy, so the counter cannot
-            # judge this block: ``recompute_ready`` holds it for an operator.
-            payload["sticky"] = True
-        if event_payload_extra:
-            payload.update(event_payload_extra)
-        _kb._append_event(conn, task_id, "gave_up", payload, run_id=run_id)
-        return True
+        else:
+            conn.execute(
+                "UPDATE tasks SET consecutive_failures = ?, "
+                "last_failure_error = ? WHERE id = ?",
+                (failures, error, task_id),
+            )
+        # Timeout/crash path's caller already emitted its own event.
+        if end_run:
+            detail = {"failures": failures, "retry_status": retry_status}
+            if infrastructure:
+                detail["infrastructure"] = True
+            run_id = _kb._end_run(
+                conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
+            )
+            _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
+        return False
+
+    # Spawn path (release_claim) is still running and also clears claim
+    # state; the timeout/crash path already did.
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', "
+        + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+           if release_claim else "")
+        + "consecutive_failures = ?, last_failure_error = ? "
+        "WHERE id = ? AND status IN ('running', 'ready', 'review')",
+        (failures, error, task_id),
+    )
+    payload = {
+        "failures": failures,
+        "effective_limit": effective_limit,
+        "limit_source": limit_source,
+        "error": error,
+        "trigger_outcome": outcome,
+        "retry_status": retry_status,
+    }
+    run_id = None
+    if end_run:
+        # Only the spawn path has an open run to close.
+        run_id = _kb._end_run(
+            conn, task_id, outcome="gave_up", status="gave_up", error=error,
+            metadata={
+                "failures": failures,
+                "trigger_outcome": outcome,
+                "effective_limit": effective_limit,
+                "limit_source": limit_source,
+                "retry_status": retry_status,
+            },
+        )
+    if force_trip:
+        # The caller applied its own bounded policy, so the counter cannot
+        # judge this block: ``recompute_ready`` holds it for an operator.
+        payload["sticky"] = True
+    if event_payload_extra:
+        payload.update(event_payload_extra)
+    _kb._append_event(conn, task_id, "gave_up", payload, run_id=run_id)
+    return True
 
 
 def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int, *, run_id=None, claim_lock=None) -> None:

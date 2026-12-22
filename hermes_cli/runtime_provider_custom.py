@@ -896,9 +896,39 @@ def _opencode_family_for_custom(requested_provider: str, base_url: str) -> Optio
     return None
 
 
+def worker_named_custom_entry(name, config):
+    """Resolve exactly the selected named entry and validate its raw wire declaration."""
+    from agent.managed_route import require_worker_mode
+
+    found = _select_named_custom_provider(name, config=config, resolve_credentials=False)
+    if not found:
+        return None
+    _, path = found
+    if path is None:
+        require_worker_mode(None)
+    raw = config[path[0]][path[1]]
+    for selector in ('api_mode', 'transport'):
+        value = raw.get(selector)
+        if value is not None and value != '':
+            require_worker_mode(_rp()._parse_api_mode(value))
+    # The legacy compatibility view may omit `transport` altogether. Preserve the
+    # validated declaration without changing the non-worker resolver's precedence.
+    entry = found[0]
+    # Match the normal new-style selector's pointer-over-inline precedence, but
+    # do not look up the pointer until the declaration has passed the gate.
+    if path[0] == 'providers' and (key_env := _clean(raw.get('key_env') or raw.get('api_key_env'))):
+        if key := get_secret_str(key_env, '').strip():
+            entry['api_key'] = key
+    mode = _rp()._parse_api_mode(raw.get('api_mode') or raw.get('transport'))
+    if mode is not None:
+        entry['api_mode'] = mode
+    return entry
+
+
 def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: Optional[str] = None,
                                   explicit_base_url: Optional[str] = None,
-                                  target_model: Optional[str] = None, config=None) -> Optional[dict[str, Any]]:
+                                  target_model: Optional[str] = None, config=None,
+                                  managed_worker: bool = False) -> Optional[dict[str, Any]]:
     """Runtime for a llamacpp alias, a bare-custom direct alias, or a configured custom entry.
     Aliases resolving to "custom" (ollama, vllm, llamacpp, …) are treated like bare ``custom``. A
     llamacpp alias with no explicit base_url resolves to the managed server first; an explicit
@@ -911,8 +941,15 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     # silently fall through to OpenRouter.
     requested_norm = (requested_provider or "").strip().lower()
     custom_provider = None
+
+    def lookup():
+        if managed_worker:
+            return worker_named_custom_entry(requested_provider, config if config is not None else rp.load_config())
+        return (rp._get_named_custom_provider(requested_provider) if config is None
+                else _get_named_custom_provider(requested_provider, config=config))
+
     if requested_norm in _LLAMACPP_ALIASES and not explicit_base_url:
-        custom_provider = rp._get_named_custom_provider(requested_provider)
+        custom_provider = lookup()
         if not custom_provider:
             return _resolve_llamacpp_runtime(requested_provider, explicit_api_key)
     if requested_norm and requested_norm != "custom" and rp._resolves_to_custom(requested_norm):
@@ -920,14 +957,20 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
     if requested_norm == "custom" and explicit_base_url:
         return _resolve_direct_alias_runtime(requested_provider, explicit_api_key, explicit_base_url)
     if custom_provider is None:
-        custom_provider = (rp._get_named_custom_provider(requested_provider) if config is None
-                           else _get_named_custom_provider(requested_provider, config=config))
+        custom_provider = lookup()
     if not custom_provider:
         return None
     base_url = ((explicit_base_url or "").strip() or custom_provider.get("base_url", "")).rstrip("/")
     if not base_url:
         return None
     explicit_key = (explicit_api_key or "").strip()
+    if managed_worker:
+        from utils import same_base_url_origin
+        if not same_base_url_origin(custom_provider['base_url'], base_url):
+            if not rp.has_usable_secret(explicit_key):
+                from agent.managed_route import require_worker_mode
+                require_worker_mode(None)
+            custom_provider = {**custom_provider, 'extra_headers': {}}
     # The credential pool is the profile's auth store (``hermes auth add``), not config: a frozen
     # config snapshot still owes a pooled ``providers:`` entry its keys, or the turn ships the
     # ``no-key-required`` placeholder to a host that wants one (C11 pool rows). An explicit launch

@@ -201,7 +201,7 @@ def test_primary_auth_failure_never_borrows_a_fallback_providers_key(tmp_path, m
 
     def resolve(config, **kwargs):
         calls.append(kwargs)
-        return {'provider': 'openrouter', 'api_key': 'fake-other-provider'}, {'provider': 'openrouter', 'model': 'x'}
+        return {'provider': 'openrouter', 'api_mode': 'chat_completions', 'api_key': 'fake-other-provider'}, {'provider': 'openrouter', 'model': 'x'}
     monkeypatch.setattr('hermes_cli.runtime_provider.resolve_runtime_with_fallback', resolve)
     monkeypatch.setattr('hermes_cli.runtime_provider_custom._resolve_named_custom_runtime', lambda **kw: None)
     built = _execute(_minimax_frame(tmp_path, monkeypatch), monkeypatch)
@@ -257,7 +257,7 @@ def _primary_auth_failure(monkeypatch, fallback_ok):
     def resolve(requested=None, **kwargs):
         calls.append(requested)
         if requested == FALLBACK['provider'] and fallback_ok:
-            return {'provider': 'openrouter', 'api_key': 'fake-fallback', 'base_url': 'https://openrouter.ai/api/v1'}
+            return {'provider': 'openrouter', 'api_mode': 'chat_completions', 'api_key': 'fake-fallback', 'base_url': 'https://openrouter.ai/api/v1'}
         raise AuthError('relogin', provider='nous', relogin_required=True)
     monkeypatch.setattr('hermes_cli.runtime_provider_custom._resolve_named_custom_runtime', lambda **kw: None)
     monkeypatch.setattr('hermes_cli.runtime_provider.resolve_runtime_provider', resolve)
@@ -299,7 +299,7 @@ def test_keyless_worker_on_a_fallback_never_sends_its_key_to_the_primary_endpoin
     monkeypatch.delenv(KEY_ENV, raising=False)
     monkeypatch.setattr('hermes_cli.runtime_provider_custom._resolve_named_custom_runtime', lambda **kw: None)
     monkeypatch.setattr('hermes_cli.runtime_provider.resolve_runtime_with_fallback', lambda config, **kw: (
-        {'provider': 'openrouter', 'api_key': fallback_key, 'base_url': 'https://openrouter.ai/api/v1'},
+        {'provider': 'openrouter', 'api_mode': 'chat_completions', 'api_key': fallback_key, 'base_url': 'https://openrouter.ai/api/v1'},
         {'provider': 'openrouter', 'model': 'fallback-model'}))
     clients = []
 

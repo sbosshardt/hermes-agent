@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
+from agent.managed_route import ManagedRouteRefused, managed_route_failure
 from agent.message_metadata import append_message, without_persistence_fields
 from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, _estimate_tools_tokens_rough
@@ -1507,6 +1508,9 @@ class _LoopState:
     max_compression_attempts: Any
     preflight_compressed: bool = False
     api_call_count: int = 0
+    # Logical slots are precharged and refunded. A route refusal instead
+    # reports attempts that actually entered the call phase, including retries.
+    api_dispatches: int = 0
     final_response: Any = None
     interrupted: bool = False
     failed: bool = False
@@ -1599,30 +1603,39 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
     while s.retry_count < s.max_retries:
+        if refusal := managed_route_failure(agent, s.messages, s.api_dispatches):
+            return refusal
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result
         if _ng.action == "break":
-            return None
+            break
+        if refusal := managed_route_failure(agent, s.messages, s.api_dispatches):
+            return refusal
         try:
             _run_phase(build_api_request, agent, s)
+            if refusal := managed_route_failure(agent, s.messages, s.api_dispatches):
+                return refusal
+            s.api_dispatches += 1
             if _run_phase(perform_api_call, agent, s).action == "break":
-                return None
+                break
             _rc = _run_phase(check_api_response, agent, s)
             if _rc.action == "return":
                 return _rc.result
             if _rc.action == "break":
-                return None
+                break
         except InterruptedError:
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
-                return None
+                break
         except Exception as api_error:
             _ae = _run_phase(handle_api_error, agent, s, api_error=api_error)
             if _ae.action == "return":
                 return _ae.result
             if _ae.action == "break":
-                return None
-    return None
+                break
+    # A fallback can restart the outer loop instead of retrying here. Stop
+    # before it refunds the call and runs preflight on the replacement wire.
+    return managed_route_failure(agent, s.messages, s.api_dispatches)
 
 
 def _finalize_from_state(agent: Any, s: _LoopState) -> dict[str, Any]:
@@ -1638,6 +1651,8 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
     veto finalizes with no inference request (the block message closes the transcript pair);
     the opt-in codex app-server runtime runs the whole turn in its subprocess
     (agent/transports/codex_app_server_session.py)."""
+    if refusal := managed_route_failure(agent, s.messages):
+        return refusal
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
@@ -1718,6 +1733,9 @@ def _run_conversation_turn(
 
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
     try:
+        # Judge the resolved init/fallback wire before a restore can replace it.
+        if refusal := managed_route_failure(agent, conversation_history or []):
+            raise ManagedRouteRefused(refusal)
         _ctx = build_turn_context(
             agent, user_message, system_message, conversation_history, task_id,
             stream_callback, persist_user_message, persist_user_timestamp,
@@ -1737,6 +1755,9 @@ def _run_conversation_turn(
             moa_active=bool(moa_config),
             title_user_message=title_user_message,
         )
+    except ManagedRouteRefused as exc:
+        # No new user row: never re-anchor a repeated prompt to a prior turn.
+        return dict(exc.result, turn_exit_reason="managed_route_before_turn")
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
         return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled
@@ -1774,6 +1795,8 @@ def _run_conversation_turn(
     while _prelude_action != "break" and (
         (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call
     ):
+        if refusal := managed_route_failure(agent, s.messages, s.api_dispatches):
+            return refusal
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)
@@ -1898,11 +1921,14 @@ def run_conversation(
     from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth
     lead_failed_turn_with_primary_auth(agent, result)
     settle_held_final(agent, result)
-    result = export_current_turn_boundary(agent, result, user_message)
+    before_turn = isinstance(result, dict) and result.get("turn_exit_reason") == "managed_route_before_turn"
+    if not before_turn:
+        result = export_current_turn_boundary(agent, result, user_message)
     if isinstance(result, dict):
         result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
     turn_tool_tally.export(agent, result)
-    _close_durable_failed_turn(agent, result)
+    if not before_turn:
+        _close_durable_failed_turn(agent, result)
     return result
 
 

@@ -61,6 +61,7 @@ for line in sys.stdin.buffer:
     with open(sys.argv[1], 'a') as log:
         log.write(json.dumps(frame.get('type', 'bootstrap')) + '\\n')
     if 'version' in frame:
+        send({'type': 'ready', 'pid': me.pid})
         send({'type': 'result', 'result': {'final_response': 'LATE_TURN'}})
     elif frame == {'type': 'finish'}:
         send({'type': 'finished'})

@@ -133,13 +133,17 @@ def recompute_init_fallback_api_mode(agent, fb_client, fb: dict) -> None:
     runs before the ``_primary_runtime`` snapshot so ``restore_primary_runtime`` replays the mode.
     A detection failure keeps the primary's mode and never blocks the fallback itself.
     """
-    from agent.chat_completion_helpers import _fallback_api_mode_hint, _fallback_api_mode_resolved
     try:
-        explicit, hinted = _fallback_api_mode_hint(fb, agent.provider, str(fb.get("base_url") or "").strip() or None)
-        agent.api_mode = hinted if explicit else _fallback_api_mode_resolved(
-            agent, agent.provider, agent.model, str(getattr(fb_client, "base_url", "") or ""))
+        agent.api_mode = init_fallback_mode(agent, fb, str(getattr(fb_client, "base_url", "") or ""))
     except Exception:
         logger.debug("Init-time fallback api_mode detection failed for %s", agent.provider, exc_info=True)
         return
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
+
+
+def init_fallback_mode(route, entry: dict, base_url: str, *, default_mode=None) -> str:
+    from agent.chat_completion_helpers import _fallback_api_mode_hint, _fallback_api_mode_resolved
+    hint_url = str(entry.get("base_url") or "").strip() or None
+    explicit, hinted = _fallback_api_mode_hint(entry, route.provider, hint_url)
+    return hinted if explicit else (default_mode or _fallback_api_mode_resolved(route, route.provider, route.model, base_url))

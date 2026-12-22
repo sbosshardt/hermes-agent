@@ -170,6 +170,7 @@ class ManagedWorker:
         self.closed = threading.Event()
         # Owner-side activity clock: a turn with no frame past agent.gateway_timeout is wedged.
         self.last_frame_at = time.monotonic()
+        self.ready = False  # set only after the owner has validated the ready frame
         # Latched the moment Stop is admitted, before any pipe write: the owner's read loop
         # supervises it even while the child has not yet said hello or read its bootstrap.
         self.stop = asyncio.Event()
@@ -217,15 +218,14 @@ class ManagedWorker:
             self.process.stdout.close()
 
     def _read_turn_frame(self):
-        """The next frame the turn loop handles. ``ACTIVITY_FRAME`` (the worker's agent is still
-        active) only moves ``last_frame_at`` and never reaches it, so it renders nowhere and never
-        counts as a Stop acknowledgment."""
+        """Deliver every handshake frame, even activity. Once ready, activity only moves
+        ``last_frame_at``: it neither renders nor counts as a Stop acknowledgment."""
         while True:
             try:
                 item = read_frame(self.process.stdout)
             except (EOFError, ValueError, OSError, RecursionError) as exc:
                 return exc  # EOF / invalid or oversized frame / closed pipe: the owner raises it
-            if item != ACTIVITY_FRAME:
+            if not self.ready or item != ACTIVITY_FRAME:
                 return item
             self.last_frame_at = time.monotonic()
 
@@ -637,6 +637,22 @@ async def _spawn_registered_worker(authority, ref, row):
     return worker, process
 
 
+def _fresh_worker_outbox(home, admission_id):
+    # reserve_for_admission always mints a NEW pid/secret claim. No retained
+    # directory (including a child's journal) belongs to that new claim.
+    from agent.managed_worker import outbox_dir
+    try:
+        directory = outbox_dir(home, 'admission-worker:' + admission_id)
+        if directory.parent.is_symlink():
+            return False
+        directory.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 async def admit_managed(authority, ref, row, policy):
     """The ingress route into a managed worker. A removed folder is refused before a worker exists,
     like the in-process runner: a worker failing in its policy scope reads as a LOST execution
@@ -648,10 +664,29 @@ async def admit_managed(authority, ref, row, policy):
         authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
         return result['final_response']
     result = _unsupported_command_result(row)
-    if result is not None:
-        authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
-        return result['final_response']
-    return await execute_managed(authority, ref, row, policy)
+    if result is None:
+        # Shutdown must see this generation even before execute_managed takes over.
+        spawning = _mark_spawning(authority, ref, row)
+        try:
+            fresh = await asyncio.to_thread(_fresh_worker_outbox, authority.profile_id, row['admission_id'])
+        except asyncio.CancelledError:
+            # No worker or reservation yet. Return normally so the drain settles
+            # its started row; a concurrent Stop below supplies its own cause.
+            return _interrupted_before_bootstrap(authority, row)
+        finally:
+            stopped = _stopped_before_spawn(authority, ref, row)
+            if spawning.get(ref.session_id) == row.get('generation'):
+                spawning.pop(ref.session_id, None)
+        if stopped:
+            return ''
+        if fresh:
+            return await execute_managed(authority, ref, row, policy)
+        text = 'Managed worker outbox unavailable. Retained work requires review.'
+        result = {'failed': True, 'completed': False, 'failure_retryable': False,
+                  'failure_reason': 'managed_route_unsupported', 'api_calls': 0,
+                  'final_response': text, 'error': text, 'messages': []}
+    authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
+    return result['final_response']
 
 
 def _unsupported_command_result(row):
@@ -742,14 +777,24 @@ async def execute_managed(authority, ref, row, policy):
             # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
             if authority.executing.get(ref.session_id) != row['generation']:
                 raise AuthorityRefusal('stale_generation')
-            with authority.sessions[ref.session_id].event_stream.lock:
-                if _prompt_frame(authority, ref, row, worker, frame):
-                    continue
             if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
                 raise AuthorityRefusal('managed_worker_failed')
             kind = frame.get('type')
-            if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
-                continue
+            if not worker.ready:
+                if (kind == 'ready' and set(frame) == {'type', 'pid'}
+                        and type(frame['pid']) is int and frame['pid'] == scope['pid']):
+                    worker.ready = True
+                    continue
+                if kind == 'preadopt_refused' and set(frame) == {'type', 'reason'}:
+                    from gateway.session_preadopt_refusal import capture_refusal
+                    captured = capture_refusal(frame['reason'], scope, policy, owner_worker_subject())
+                    authority.pending_results[row['admission_id']] = captured
+                    return captured['result']['final_response']
+                # The reader deliberately delivers activity before ready instead of filtering it.
+                raise AuthorityRefusal('invalid_worker_frame')
+            with authority.sessions[ref.session_id].event_stream.lock:
+                if _prompt_frame(authority, ref, row, worker, frame):
+                    continue
             if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
                 continue

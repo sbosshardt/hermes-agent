@@ -58,7 +58,8 @@ from agent.subagents.toolsets import (
 from agent.subagents.results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
 )
-from tools.registry import tool_error
+from agent.managed_route import ManagedRouteRefused
+from tools.registry import tool_error, tool_result
 
 _ROLES = frozenset({"leaf", "orchestrator"})
 
@@ -450,9 +451,10 @@ def _run_single_child(
         result, failure_entry, _child_close_deferred = run.await_child()
         if failure_entry is not None:
             return run.settle(failure_entry)
-        run.turn_exit_reason = result.get("turn_exit_reason") if isinstance(result, dict) else None
 
         schema = _validate_child_output_schema(child, result, task_index, run.child_task_id, run.relay_text)
+        # The correction turn can itself end in a terminal route refusal.
+        run.turn_exit_reason = result.get("turn_exit_reason") if isinstance(result, dict) else None
         _merge_late_steer(result, _subagent_id, child)
         # Flush any remaining batched progress to gateway
         if child_progress_cb and hasattr(child_progress_cb, "_flush"):
@@ -504,9 +506,9 @@ def _build_children(
     top_role: str, max_iterations: int, parent_agent,
     live_deleg_id: Optional[str], live_writers: list, task_images: Optional[list[Optional[list[str]]]] = None,
     rebuild: Optional[list[dict[str, Any]]] = None,
-) -> tuple[list[tuple], Optional[str]]:
+) -> tuple[list[tuple], str | dict[str, Any] | None]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
-    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
+    ``(children, None)`` or ``([], error)`` with error text or a managed refusal result. ``rebuild`` (action='continue')
     gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults."""
     from agent.subagents.live_log import wrap_progress_callback
     from agent.subagents.output_schema import append_output_contract
@@ -527,12 +529,13 @@ def _build_children(
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
             )
-        except ValueError as exc:
-            # An owner refusal can land mid-batch: the siblings built so far hold reservations.
+        except (ValueError, ManagedRouteRefused) as exc:
+            # The constructor path closes its own handle. Earlier siblings still
+            # hold reservations and will never reach normal batch cleanup.
             for _, _, built in children:
                 _detach_child(parent_agent, built)
                 _close_child(built, "Failed to close child after a refused sibling")
-            return [], str(exc)
+            return [], exc.result if isinstance(exc, ManagedRouteRefused) else str(exc)
         pin_child_service_tier(child, route.creds)
         if isinstance(getattr(child, "_delegate_resume", None), dict):
             child._delegate_resume["route"] = route
@@ -720,6 +723,8 @@ def delegate_task(
         task_list, task_schemas, routes, top_role=top_role, max_iterations=default_max_iter, parent_agent=parent_agent,
         live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
     )
+    if isinstance(err, dict):
+        return tool_result(err)  # retain failure_reason and failure_retryable at the tool boundary
     if err:
         return tool_error(err)
     batch = _Batch(

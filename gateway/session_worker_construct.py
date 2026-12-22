@@ -152,7 +152,7 @@ def _dict_list(value):
     return value is None or (isinstance(value, list) and all(isinstance(e, dict) for e in value))
 
 
-def route_runtime(policy, frozen, model, key, *, fallback=True):
+def route_runtime(policy, frozen, model, key, *, fallback=True, managed_worker=False):
     """``(runtime, fallback_entry)`` for a launch-policy route: the session's FROZEN config and launch
     credential, walking its own fallback chain on an AuthError unless ``fallback=False`` (a session
     control asking which route the session itself runs). The one resolver an in-process turn
@@ -173,9 +173,12 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
     # ``model.base_url`` edit must not carry this route's frozen credential to the new host
     # (R2-M2). The auth-store pool is not config, so refresh/rotation still applies.
     with frozen_runtime_config(frozen):
+        if managed_worker and not provider:
+            from hermes_cli.runtime_provider import resolve_requested_provider
+            provider = resolve_requested_provider()
         runtime = _resolve_named_custom_runtime(requested_provider=provider,
             explicit_api_key=key, explicit_base_url=launch_url,
-            target_model=model, config=frozen)
+            target_model=model, config=frozen, **({"managed_worker": True} if managed_worker else {}))
         if runtime is not None:
             return runtime, None
         # Only a bound launch key is explicit: the frozen ``model.api_key`` is config, which the
@@ -195,33 +198,22 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
 
 
 def worker_route(policy, construct):
-    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides for the worker's agent, resolved
-    as the in-process turn resolves its route (``route_runtime`` with the launch key, if one was bound),
-    from this process's profile home (its HERMES_HOME and ``.env``). The frozen ``model.base_url`` alone
-    is not the route: a per-model api_mode (opencode-go Responses models) and a resolved endpoint
-    (Bedrock's regional URL) come only from resolution. A fallback entry's route belongs to another
-    provider and model, so the primary never carries it; the agent's own fallback chain switches them
-    together (#139155).
+    """Prepare the only route the worker constructor may activate."""
+    from agent.worker_route_binding import prepare_worker_route
+    from agent.agent_init_fallback import _fallback_entries
+    from agent.safe_worker_policy import safe_worker_enabled
+    from hermes_cli.fallback_config import get_fallback_chain
+    from hermes_cli.runtime_provider import frozen_runtime_config
 
-    A primary AuthError walks the chain the agent will actually get: the owner's per-turn
-    ``construct_v1`` chain (an ordinary session's refreshed profile fallbacks) when it was sent,
-    the frozen snapshot's otherwise (older owner)."""
     frozen, model = policy.effective()
-    if 'fallback_model' in construct:
-        frozen = {**frozen, 'fallback_providers': construct['fallback_model'] or [], 'fallback_model': None}
-    runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'])
-    if fallback_entry is not None:
-        return {}
-    api_mode = runtime.get('api_mode')
-    # A built-in provider's chat_completions is the resolver's default unless model.api_mode set it: None
-    # leaves the agent's model-aware upgrade (GPT-5 on OpenRouter to Responses). A custom route's mode
-    # is its endpoint's own (providers.<name>/custom_providers[] or URL-detected), which the in-process
-    # turn's ``custom`` provider never upgrades; the worker's ``custom:<name>`` would.
-    if (api_mode == 'chat_completions' and runtime.get('provider') != 'custom'
-            and not (frozen.get('model') or {}).get('api_mode')):
-        api_mode = None
-    return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode}
+    chain = _fallback_entries(construct['fallback_model'] if 'fallback_model' in construct else get_fallback_chain(frozen))
+    if safe_worker_enabled():
+        chain = []
+    with frozen_runtime_config(frozen):
+        return prepare_worker_route(
+            lambda: route_runtime(policy, frozen, model, construct['api_key'], fallback=False, managed_worker=True)[0],
+            model, frozen.get('model') or {}, chain,
+        )
 
 
 def checkpoint_agent_kwargs(config):

@@ -325,8 +325,7 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
         agent.api_mode = _mandated if _mandated is not None else "chat_completions"
 
 
-def _finalize_routing(agent, api_mode, credential_pool):
-    from hermes_cli.providers import is_actual_route
+def _validate_routing_pool(agent, credential_pool):
     # Credential-pool validation runs AFTER provider auto-detection so a pool scoped to
     # "anthropic" isn't rejected for provider=None + anthropic.com URL.
     # Regression from #63048 which placed this check before the URL-based auto-detection block above (fixed
@@ -341,6 +340,8 @@ def _finalize_routing(agent, api_mode, credential_pool):
         except Exception:
             agent._credential_pool = None
 
+
+def _warm_bound_transport(agent):
     # Warm the transport cache so import errors surface at init (non-fatal: some modes lack one).
     with suppress(Exception):
         agent._get_transport()
@@ -355,6 +356,10 @@ def _finalize_routing(agent, api_mode, credential_pool):
         with suppress(Exception):
             from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
             start_nous_auth_keepalive()
+
+
+def _normalize_route_model(agent, api_mode):
+    from hermes_cli.providers import is_actual_route
 
     with suppress(Exception):
         from hermes_cli.model_normalize import (
@@ -400,6 +405,8 @@ def _finalize_routing(agent, api_mode, credential_pool):
         if hasattr(agent, "_transport_cache"):
             agent._transport_cache.clear()
 
+
+def _prewarm_openrouter(agent):
     # Pre-warm the OpenRouter metadata cache (1h TTL) off-thread so the first pricing estimate
     # doesn't block. Process-level Event guard: an unguarded spawn leaks a thread per message.
     if (agent.provider == "openrouter" or agent._is_openrouter_url()) and \
@@ -408,6 +415,13 @@ def _finalize_routing(agent, api_mode, credential_pool):
         threading.Thread(
             target=fetch_model_metadata, daemon=True, name="openrouter-prewarm",
         ).start()
+
+
+def _finalize_routing(agent, api_mode, credential_pool):
+    _validate_routing_pool(agent, credential_pool)
+    _warm_bound_transport(agent)
+    _normalize_route_model(agent, api_mode)
+    _prewarm_openrouter(agent)
 
 
 def _set_defaults(agent, table: dict[str, Any]) -> None:
@@ -637,7 +651,7 @@ def _print_key_banner(key, label: str, warn_missing: bool = False) -> None:
         print("⚠️  Warning: API key appears invalid or missing")
 
 
-def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
+def _init_anthropic_client(agent, api_key, base_url, _provider_timeout, *, prepared=None):
     """anthropic_messages: native Anthropic SDK (or AnthropicBedrock for Bedrock+Claude)."""
     from agent.anthropic_adapter import build_anthropic_client
     from agent.anthropic_credentials import native_anthropic_fallback_token
@@ -680,8 +694,12 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # cause 401/403 on their endpoints. See #1739.
     from agent.anthropic_credentials import anthropic_route_is_oauth
     agent._is_anthropic_oauth = anthropic_route_is_oauth(base_url, effective_key, provider=agent.provider)
+    bound = {}
+    if prepared is not None:
+        agent._prepared_anthropic_headers = prepared.default_headers
+        bound["configured_headers"] = dict(prepared.default_headers)
     agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout, provider=agent.provider,
-                                                     requested_provider=getattr(agent, "requested_provider", None))
+                                                     requested_provider=getattr(agent, "requested_provider", None), **bound)
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with model: {agent.model} (Anthropic native)")
         _print_key_banner(effective_key, "token")
@@ -832,7 +850,7 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
         "configuration."))
 
 
-def _apply_openai_header_policy(agent, client_kwargs: dict[str, Any]) -> None:
+def _apply_openai_header_policy(agent, client_kwargs: dict[str, Any], *, prepared=None) -> None:
     """Mutate ``client_kwargs`` (== ``agent._client_kwargs``) with header/TLS policy, in order:
     OpenRouter Claude beta header → model.default_headers → custom-provider TLS/extra_headers."""
     # Fine-grained tool streaming for Claude on OpenRouter: without the beta header
@@ -847,7 +865,8 @@ def _apply_openai_header_policy(agent, client_kwargs: dict[str, Any]) -> None:
             headers["x-anthropic-beta"] = ",".join(filter(None, (existing_beta, _TOOL_STREAMING_BETA)))
             client_kwargs["default_headers"] = headers
     # model.default_headers override provider/SDK defaults (WAFs rejecting SDK headers).
-    agent._apply_user_default_headers()
+    if prepared is None:
+        agent._apply_user_default_headers()
     try:
         from agent.custom_entry_pool import custom_runtime_name
         from hermes_cli.config import (apply_custom_provider_extra_headers_to_client_kwargs,
@@ -857,15 +876,28 @@ def _apply_openai_header_policy(agent, client_kwargs: dict[str, Any]) -> None:
         apply_custom_provider_tls_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries)
         # Per-provider extra_headers applied last so the most specific config level wins; a named route sends
         # only its own entry's, never another account's at its URL. SECURITY: values may carry credentials — never log them.
-        apply_custom_provider_extra_headers_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries, provider_name=(
-            custom_runtime_name(agent.provider, agent.requested_provider, _cp_base_url)))
+        if prepared is None:
+            apply_custom_provider_extra_headers_to_client_kwargs(client_kwargs, _cp_base_url, _cp_entries, provider_name=(
+                custom_runtime_name(agent.provider, agent.requested_provider, _cp_base_url)))
     except Exception:
         logger.debug("custom-provider TLS resolution skipped", exc_info=True)
+    if prepared is not None and prepared.default_headers:
+        client_kwargs["default_headers"] = {**(client_kwargs.get("default_headers") or {}),
+                                            **dict(prepared.default_headers)}
 
 
-def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout):
+def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout, *, prepared=None):
     """OpenAI-wire client: resolve kwargs, apply header/TLS policy, construct."""
-    if api_key and base_url:
+    if prepared is not None:
+        if prepared.fallback:
+            client_kwargs = {"api_key": api_key, "base_url": base_url}
+            if prepared.default_query:
+                client_kwargs["default_query"] = dict(prepared.default_query)
+            if _provider_timeout is not None:
+                client_kwargs["timeout"] = _provider_timeout
+        else:
+            client_kwargs = _explicit_client_kwargs(agent, api_key, base_url, _provider_timeout)
+    elif api_key and base_url:
         client_kwargs = _explicit_client_kwargs(agent, api_key, base_url, _provider_timeout)
     else:
         client_kwargs = _routed_client_kwargs(agent, fallback_model, _provider_timeout)
@@ -874,7 +906,7 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
                 print(f"🤖 AI Agent initialized with MoA preset: {agent.model}")
             return
     from hermes_cli.providers import is_actual_route
-    if is_actual_route(agent.provider, client_kwargs.get("base_url", "")):
+    if prepared is None and is_actual_route(agent.provider, client_kwargs.get("base_url", "")):
         agent.api_mode = "chat_completions"
         if hasattr(agent, "_transport_cache"):
             agent._transport_cache.clear()
@@ -886,10 +918,14 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
             raise
 
     agent._client_kwargs = client_kwargs  # stored for rebuilding after interrupt
-    _apply_openai_header_policy(agent, client_kwargs)
+    if prepared is not None:
+        _apply_openai_header_policy(agent, client_kwargs, prepared=prepared)
+    else:
+        _apply_openai_header_policy(agent, client_kwargs)
     agent.api_key = client_kwargs.get("api_key", "")
     agent.base_url = client_kwargs.get("base_url", agent.base_url)
     try:
+        agent._prepared_fallback_http = prepared is not None and prepared.fallback
         agent.client = agent._create_openai_client(client_kwargs, reason="agent_init", shared=True)
         if not agent.quiet_mode:
             print(f"🤖 AI Agent initialized with model: {agent.model}")
@@ -902,21 +938,27 @@ def _init_openai_client(agent, api_key, base_url, fallback_model, _provider_time
         raise RuntimeError(f"Failed to initialize OpenAI client: {e}")
 
 
-def _build_client(agent, api_key, base_url, fallback_model):
+def _build_client(agent, api_key, base_url, fallback_model, *, prepared=None):
     # LLM client per wire mode (raw_codex=True: the main agent needs direct
     # responses.stream()). One provider/model timeout up front so every path applies it.
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
     if agent.api_mode == "anthropic_messages":
-        _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
+        if prepared is None:
+            _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
+        else:
+            _init_anthropic_client(agent, api_key, base_url, _provider_timeout, prepared=prepared)
     elif agent.provider == "moa":
         _init_moa_client(agent, api_key)
     elif agent.api_mode == "bedrock_converse":
         _init_bedrock_client(agent, base_url)
     else:
-        _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout)
-    if getattr(agent, "_fallback_activated", False):  # during construction, only the init-time chain walk sets it
+        if prepared is None:
+            _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout)
+        else:
+            _init_openai_client(agent, api_key, base_url, fallback_model, _provider_timeout, prepared=prepared)
+    if prepared is None and getattr(agent, "_fallback_activated", False):  # during construction, only the init-time chain walk sets it
         bind_init_fallback_runtime(agent)
 
 
@@ -1350,6 +1392,12 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     # legitimate "system prompt + summary + tail".
     protect_first = max(0, int(cfg.get("protect_first_n", 3)))
     checkpoint_required = is_truthy_value(cfg.get("checkpoint_required"), default=False)
+    # A restricted worker must fail construction too, but as a terminal route
+    # refusal the owner can settle, not a lost worker. Never turn checkpoints off.
+    if checkpoint_required and getattr(agent, "api_mode", None) == "codex_app_server":
+        from agent.managed_route import ManagedRouteRefused, managed_route_failure
+        if refusal := managed_route_failure(agent, [], app_server=True):
+            raise ManagedRouteRefused(refusal)
     from agent.conversation_compression_checkpoint import _refuse_checkpoint_required_on_codex_app_server
     _refuse_checkpoint_required_on_codex_app_server(checkpoint_required, getattr(agent, "api_mode", None))
     app_server_auto, responses_native, compact_threshold = _compression_codex_settings(cfg)
@@ -2055,6 +2103,7 @@ def init_agent(
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+    _prepared_worker_route=None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
@@ -2101,8 +2150,21 @@ def init_agent(
     agent._credential_pool = credential_pool
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
-    _resolve_api_mode(agent, api_mode, provider_name, base_url)
-    _finalize_routing(agent, api_mode, credential_pool)
+    prepared = _prepared_worker_route
+    if prepared is None:
+        _resolve_api_mode(agent, api_mode, provider_name, base_url)
+        _finalize_routing(agent, api_mode, credential_pool)
+    else:
+        from agent.worker_route_binding import PreparedWorkerRoute
+        if type(prepared) is not PreparedWorkerRoute:
+            raise TypeError("invalid prepared worker route")
+        agent.provider, agent.requested_provider = prepared.provider, prepared.requested_provider
+        agent.model, agent.api_mode = prepared.model, prepared.api_mode
+        agent.base_url = base_url = prepared.base_url
+        api_key = prepared.api_key
+        agent._credential_pool = None  # retain legacy managed-worker primary pool behavior
+        _warm_bound_transport(agent)
+        _prewarm_openrouter(agent)
 
     # Platform callbacks are stored under their parameter names verbatim.
     for _cb in _CALLBACK_PARAMS:
@@ -2129,7 +2191,13 @@ def init_agent(
     _init_prompt_cache_config(agent)
     _init_turn_state(agent, run_budget_seconds)
     _set_defaults(agent, _STREAM_STATE)
-    _build_client(agent, api_key, base_url, fallback_model)
+    if prepared is None:
+        _build_client(agent, api_key, base_url, fallback_model)
+    else:
+        _build_client(agent, api_key, base_url, fallback_model, prepared=prepared)
+        if prepared.fallback:
+            agent._fallback_activated = True
+            bind_init_fallback_runtime(agent)
     _init_fallback_chain(agent, fallback_model)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
     persistence = persistence if persistence is not None else stand_in_interface(session_db)

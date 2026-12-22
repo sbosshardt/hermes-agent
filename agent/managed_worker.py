@@ -404,27 +404,51 @@ def execute(frame, channel, controls_in=None):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
     bind_worker_policy(frame)
-    from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC
+    from agent.runtime_session_store import FRESH_ADMISSION, RuntimeSessionStore, WorkerRPC
     scope = dict(frame['scope'])
     # This process serves exactly one turn of one profile: bind it as the runtime scope. The
     # profile state is this process's own (its environment names the home), so only the slot.
     from hermes_scope import LOCAL_OWNER, LOCAL_TENANT, Fence, Scope, push_state
     push_state(scope=Scope(LOCAL_TENANT, frame['home'], LOCAL_OWNER).for_turn(
         scope['session_id'], scope['execution_id'], Fence(scope['epoch'], scope['generation'])))
-    rpc = WorkerRPC(frame['home'])
-    adopted = rpc('worker.adopt', **{k: v for k, v in scope.items() if k != 'epoch'})
-    if adopted['owner_epoch'] != scope['epoch']:
-        raise RuntimeError('stale_epoch')
-    store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
+    from gateway.session_policy import policy_scope, restore_policy
+    from gateway.session_worker_construct import construct_kwargs, worker_route
+    policy = restore_policy(frame['policy'])
+    construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
+    # Only this pre-adoption stage may emit a known refusal. An exception after adoption
+    # follows the existing managed worker result/loss paths.
+    refusal = None
+    with policy_scope(policy, home=frame['home']):
+        try:
+            route = worker_route(policy, {**construct, 'api_key': frame['api_key']})
+        except Exception as exc:
+            from agent.managed_route import ManagedRouteRefused
+            from hermes_cli.turn_exit import credential_failure_flags
+            if type(exc) is ManagedRouteRefused:
+                refusal = 'managed_route_unsupported'
+            else:
+                flags = credential_failure_flags(exc)
+                if flags.get('credentials_rate_limited'):
+                    refusal = 'credential_quota'
+                elif flags.get('credentials_terminal'):
+                    refusal = 'credential_relogin'
+                else:
+                    raise
+    if refusal is not None:
+        channel.send('preadopt_refused', reason=refusal)
+        return 1
     from gateway.session_kanban import bind_worker_context
-    bind_worker_context(frame)
+    activate = bind_worker_context(frame)
+    rpc = WorkerRPC(frame['home'])
+    store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), FRESH_ADMISSION)
+    if activate is not None:
+        activate()
     # Background processes a previous admission of this session started outlive that worker
     # (F24); adopt them so process_manage in this turn can poll and kill them.
     from terminal_backends.process_registry import process_registry
     process_registry.recover_from_checkpoint()
     # Store construction binds the delegation ledger before tool discovery.
-    from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks
-    policy = restore_policy(frame['policy'])
+    from gateway.session_policy import register_worker_hooks
     register_worker_hooks(policy)
     discover_profile_mcp(policy)
     from run_agent import AIAgent
@@ -432,43 +456,50 @@ def execute(frame, channel, controls_in=None):
     from approval.context import set_current_session_key
     set_current_session_key(frame['route'])
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
-    from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
-    construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
+    from gateway.session_worker_construct import checkpoint_agent_kwargs, routing_agent_kwargs
     controls = WorkerControls(channel, frame['route'], controls_in)
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     turn_done = threading.Event()  # ends forward_activity
     try:
         with policy_scope(policy, home=frame['home']):
-            agent = _construct_agent(frame, AIAgent, policy, model=policy.model, provider=policy.provider, base_url=policy.base_url,
-                api_key=frame['api_key'], session_db=store, session_id=scope['session_id'],
-                # delegate_task stays offered: each child is reserved by the owner under this
-                # execution (agent/runtime_session_child.py) and retires with it.
-                enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
-                reasoning_config=policy.reasoning_config,
-                # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
-                platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
-                gateway_session_key=frame['route'], user_id=frame['user_id'], chat_id=frame['chat_id'],
-                skip_context_files=policy.ignore_rules, load_soul_identity=not policy.ignore_rules,
-                skip_memory=policy.ignore_rules, skip_background_review=True, quiet_mode=True,
-                pass_session_id=policy.pass_session_id,
-                **checkpoint_agent_kwargs(policy.config()), **construct,
-                **routing_agent_kwargs(policy.config(), policy.model, policy.provider, policy.base_url),
-                stream_delta_callback=lambda text: channel.send('delta', text=text) if text else None,
-                clarify_callback=controls.clarify,
-                tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
-                tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
-                                                                                         **tool_frame(call_id, name, args, result)))
+            from agent.managed_route import ManagedRouteRefused
+            try:
+                agent = _construct_agent(frame, AIAgent, route, session_db=store, session_id=scope['session_id'],
+                    # delegate_task stays offered: each child is reserved by the owner under this
+                    # execution (agent/runtime_session_child.py) and retires with it.
+                    enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
+                    reasoning_config=policy.reasoning_config,
+                    # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
+                    platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
+                    gateway_session_key=frame['route'], user_id=frame['user_id'], chat_id=frame['chat_id'],
+                    skip_context_files=policy.ignore_rules, load_soul_identity=not policy.ignore_rules,
+                    skip_memory=policy.ignore_rules, skip_background_review=True, quiet_mode=True,
+                    pass_session_id=policy.pass_session_id,
+                    **checkpoint_agent_kwargs(policy.config()), **construct,
+                    **routing_agent_kwargs(policy.config(), route.model, route.provider, route.base_url),
+                    stream_delta_callback=lambda text: channel.send('delta', text=text) if text else None,
+                    clarify_callback=controls.clarify,
+                    tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
+                    tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
+                                                                                             **tool_frame(call_id, name, args, result)))
+            except ManagedRouteRefused as exc:
+                # _construct_agent already recorded the card exit. No usable
+                # agent exists; settle the adopted execution without a turn.
+                channel.send('ready', pid=os.getpid())
+                result = {'provider': policy.provider, 'model': policy.model, **exc.result}
+                return _finish_worker_result(channel, controls, store, result)
             controls.agent = agent
+            if controls.stopped.is_set():
+                from agent.interrupt_compat import request_hard_interrupt
+                request_hard_interrupt(agent)
+            # The owner filters activity only after it reads and validates ready.
+            channel.send('ready', pid=os.getpid())
             interval = activity_frame_interval(frame)
             if interval is not None:
                 from agent.memory_provider import spawn_context_thread
                 spawn_context_thread(forward_activity, name='managed-activity',
                                      args=(agent, channel, turn_done, interval)).start()
-            if controls.stopped.is_set():
-                from agent.interrupt_compat import request_hard_interrupt
-                request_hard_interrupt(agent)
-            channel.send('ready', pid=os.getpid())
             history = store.get_messages_as_conversation(scope['session_id'])
             from gateway.session_kanban import run_worker_turns
             if 'attachments_v1' in frame:
@@ -489,18 +520,7 @@ def execute(frame, channel, controls_in=None):
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
             retire_agent(agent)
             agent = None
-            # The auto-title thread bills through this store from a daemon thread; a title landing
-            # after execution.finish is a stale_generation write that fails the close-time flush.
-            from agent.title_generator import wait_for_title_upgrades
-            wait_for_title_upgrades()
-            store.flush_token_counts()
-            if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
-                result['final_response'] = ''
-            channel.send('result', result=result_frame(result))
-            if not controls.finish.wait(30):
-                raise ValueError('managed_finish_timeout')
-            store.finish()
-            channel.send('finished')
+            _finish_worker_result(channel, controls, store, result)
     finally:
         turn_done.set()
         unregister_gateway_notify(frame['route'])
@@ -513,12 +533,26 @@ def execute(frame, channel, controls_in=None):
                 rpc.close()
 
 
-def _construct_agent(frame, factory, policy, **kwargs):
+def _finish_worker_result(channel, controls, store, result):
+    # The auto-title thread bills through this store from a daemon thread; a title landing
+    # after execution.finish is a stale_generation write that fails the close-time flush.
+    from agent.title_generator import wait_for_title_upgrades
+    wait_for_title_upgrades()
+    store.flush_token_counts()
+    if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
+        result['final_response'] = ''
+    channel.send('result', result=result_frame(result))
+    if not controls.finish.wait(30):
+        raise ValueError('managed_finish_timeout')
+    store.finish()
+    channel.send('finished')
+
+
+def _construct_agent(frame, factory, route, **kwargs):
     """Agent construction resolves the provider credentials; a Kanban attempt that fails here
     still books the one-shot exit mapping (quota wall 75, re-login 78) before the crash."""
     try:
-        from gateway.session_worker_construct import worker_route
-        return factory(**{**kwargs, **worker_route(policy, kwargs)})
+        return factory(_prepared_worker_route=route, **kwargs)
     except Exception as exc:
         from gateway.session_kanban import record_start_failure
         record_start_failure(frame, exc)
@@ -579,7 +613,7 @@ def main():
         # silent death; nothing reads stdin before this point, so the deadlock window is unchanged.
         controls_in = _claim_stdin_control()
         frame = validate_bootstrap(read_frame(controls_in))
-        execute(frame, channel, controls_in)
+        return execute(frame, channel, controls_in) or 0
     except Exception:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
@@ -587,7 +621,6 @@ def main():
         return 1
     finally:
         channel.stream.close()
-    return 0
 
 
 if __name__ == '__main__':

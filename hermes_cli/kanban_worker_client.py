@@ -25,6 +25,8 @@ from typing import Optional
 OWNER_WAIT_S = 180.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
+# Brief read-only retry window after the owner has already answered terminal.
+_RESULT_RECEIPT_WAIT_S = 5.0
 
 
 def admission_answer_budget():
@@ -47,7 +49,7 @@ class _Claim:
         return time.monotonic() - self.answered
 
 
-async def run(params, board_db):
+async def run(params, board_db) -> Optional[int]:
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
     from hermes_cli.gateway_owner_restart import restartable
@@ -88,7 +90,7 @@ async def run(params, board_db):
                     f' (HTTP {status})' if status else '')
                 raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
-            return _exit_code(receipt, params, board_db)
+            return await _read_terminal_exit(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
@@ -127,6 +129,24 @@ async def _await_receipt(client, params, board_db, claim):
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt
+
+
+async def _read_terminal_exit(receipt, params, board_db):
+    from hermes_cli.kanban_owner_recovery import PreadoptReceiptUnreadable
+    deadline = time.monotonic() + _RESULT_RECEIPT_WAIT_S
+    while True:
+        try:
+            return await asyncio.to_thread(_exit_code, receipt, params, board_db)
+        except PreadoptReceiptUnreadable:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(min(0.5, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            # No terminal verdict from this process. The dispatcher holds on the same
+            # unreadable proof, and may recover the exact result once we are gone.
+            print('Kanban owner receipt unreadable; deferring verdict to dispatcher', file=sys.stderr)
+            return None
 
 
 def _exit_code(receipt, params, board_db):
@@ -169,6 +189,7 @@ def main():
     try:
         submitted = _submit()
         if submitted is None:
+            # Reclaimed before launch or no readable terminal verdict: no exit trailer.
             write_trailer = False
             return 0
         rc = submitted

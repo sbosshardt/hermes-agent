@@ -187,13 +187,13 @@ def _make_board(tmp_path, *, status="running", task_pid=None, run_id=1, lock="lk
         "CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, worker_pid INTEGER,"
         " current_run_id INTEGER, claim_lock TEXT, claim_expires INTEGER);"
         "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, ended_at INTEGER,"
-        " worker_pid INTEGER, claim_expires INTEGER);"
+        " worker_pid INTEGER, claim_expires INTEGER, task_id TEXT, status TEXT, claim_lock TEXT);"
     )
     conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
                  ("t_live", status, task_pid, run_id, lock, task_expires))
     if run_id is not None:
-        conn.execute("INSERT INTO task_runs VALUES (?, ?, ?, ?)",
-                     (run_id, run_ended, run_pid, run_expires))
+        conn.execute("INSERT INTO task_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (run_id, run_ended, run_pid, run_expires, "t_live", "running", lock))
     conn.commit()
     conn.close()
     return db

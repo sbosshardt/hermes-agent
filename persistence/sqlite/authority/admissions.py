@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
 from persistence.authority.admissions import (
     ANY_HEAD,
@@ -99,11 +99,13 @@ class SQLiteAdmissionRepository:
     def settle(self, *, epoch: int, admission_id: str, generation: int,
                outcome: Literal["completed", "interrupted", "rejected", "failed"],
                result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None,
-               boundary: TurnBoundary | None = None) -> AdmissionRecord:
+               boundary: TurnBoundary | None = None, unadopted_reservation: tuple[str, str, str] | None = None,
+               check_unadopted: Callable[[], None] | None = None) -> AdmissionRecord:
         with refused():
             return _record(store.settle_session_input(
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, outcome=outcome,
-                result=result, _transfers=transfers, boundary=boundary))
+                result=result, _transfers=transfers, boundary=boundary,
+                unadopted_reservation=unadopted_reservation, check_unadopted=check_unadopted))
 
     def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
         with refused():

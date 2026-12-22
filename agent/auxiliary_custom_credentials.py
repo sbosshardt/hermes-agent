@@ -27,7 +27,7 @@ def _normalize_api_key(raw: Any) -> str | Callable[[], str]:
     return raw.strip() if isinstance(raw, str) else ""
 
 
-def declared_custom_key_for_base_url(base_url: str, provider: str) -> Any:
+def declared_custom_key_for_base_url(base_url: str, provider: str, *, config=None) -> Any:
     """The credential declared by the ``providers:`` entry owning *base_url*, else ``""``.
 
     A bare ``custom`` route can name a URL that a config-declared provider owns; that entry's own
@@ -41,7 +41,8 @@ def declared_custom_key_for_base_url(base_url: str, provider: str) -> Any:
         logger.debug("Declared custom credential imports unavailable", exc_info=True)
         return ""
     try:
-        found = custom_entry_for_endpoint(base_url, provider)
+        found = (custom_entry_for_endpoint(base_url, provider) if config is None else
+                 custom_entry_for_endpoint(base_url, provider, config=config))
         if not found:
             return ""
         name, entry = found

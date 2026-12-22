@@ -38,7 +38,11 @@ def _snapshot_primary_runtime(agent):
         "compressor_context_length": _cc.context_length,
         "compressor_threshold_tokens": _cc.threshold_tokens,
     }
+    if getattr(agent, "_prepared_fallback_http", False) is True:
+        agent._primary_runtime["prepared_http"] = True
     if agent.api_mode == "anthropic_messages":
+        if isinstance(headers := getattr(agent, "_prepared_anthropic_headers", None), tuple):
+            agent._primary_runtime["prepared_anthropic_headers"] = headers
         agent._primary_runtime.update({
             "anthropic_api_key": agent._anthropic_api_key,
             "anthropic_base_url": agent._anthropic_base_url,
@@ -92,7 +96,11 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "compressor_api_mode": getattr(cc, "api_mode", agent.api_mode),
         "compressor_threshold_tokens": cc.threshold_tokens if cc else 0,
     }
+    if getattr(agent, "_prepared_fallback_http", False) is True:
+        rt["prepared_http"] = True
     if api_mode == "anthropic_messages":
+        if isinstance(headers := getattr(agent, "_prepared_anthropic_headers", None), tuple):
+            rt["prepared_anthropic_headers"] = headers
         rt.update({
             "anthropic_api_key": agent._anthropic_api_key,
             "anthropic_base_url": agent._anthropic_base_url,

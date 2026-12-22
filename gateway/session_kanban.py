@@ -166,13 +166,28 @@ async def run_task(connection, params):
 
 
 def bind_worker_context(frame):
-    """Only the adopted private exec calls this, before tool discovery imports."""
-    import os
-    context = json.loads(frame['policy'].get('kanban_json') or 'null')
-    if context is None:
+    """Check the saved claim before adoption; defer all binding effects until it succeeds."""
+    policy = frame['policy']
+    raw = policy.get('kanban_json')
+    if raw is None and policy.get('source') != 'kanban':
         return
-    if frame['policy']['source'] != 'kanban':
+    context = json.loads(raw or 'null')
+    if (policy.get('source') != 'kanban' or not isinstance(context, dict)
+            or type(context.get('run_id')) is not int
+            or any(not isinstance(context.get(k), str) or not context[k] or context[k] != context[k].strip()
+                   for k in ('task_id', 'db', 'claim_lock')) or not Path(context['db']).is_absolute()):
         raise ValueError('invalid_kanban_policy')
+    # The dispatcher pins the submitter PID, not this interpreter. Never use
+    # ambient pins; the transaction below checks the claim again before binding.
+    from agent.kanban_turn_recovery import worker_claim_is_live
+    if not worker_claim_is_live(task_id=context['task_id'], db_path=context['db'], run_id=str(context['run_id']),
+                                claim_lock=context['claim_lock'], verify_pid=False):
+        raise AuthorityRefusal('stale_kanban_claim')
+    return lambda: _activate_worker_context(context)
+
+
+def _activate_worker_context(context):
+    import os
     env = {'HERMES_KANBAN_TASK': context['task_id'], 'HERMES_KANBAN_BOARD': context['board'],
         'HERMES_KANBAN_DB': context['db'], 'HERMES_KANBAN_RUN_ID': str(context['run_id']),
         'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
@@ -192,19 +207,18 @@ def bind_worker_context(frame):
     from hermes_cli import kanban_db as kb
     with connect_closing(Path(context['db'])) as conn:
         with kb.write_txn(conn):
-            task = kb.get_task(conn, context['task_id'])
-            if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
-                    or task.claim_lock != context['claim_lock']):
+            from agent.kanban_turn_recovery import claim_rows_live
+            if not claim_rows_live(conn, context['task_id'], context['run_id'], context['claim_lock'], verify_pid=False):
                 raise AuthorityRefusal('stale_kanban_claim')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
             from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
             fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
+            kb._append_event(conn, context['task_id'], 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
                              'started_at': fingerprint}, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
-                                   (task.id, context['run_id'])).fetchone()
+                                   (context['task_id'], context['run_id'])).fetchone()
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
     # inherited it from the dispatcher's environment); this daemon's own default is not that.
     expires = json.loads(claimed[0]).get('expires') if claimed else None
@@ -311,7 +325,11 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
+    from agent.managed_route import ManagedRouteRefused
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+    if isinstance(exc, ManagedRouteRefused):
+        _record_worker_result(context, turn_exit_code(exc.result, kanban_worker=True), exc.result['final_response'])
+        return
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
@@ -380,12 +398,21 @@ def _bound_claim_is_live(context):
 
 
 def worker_result(path, params):
-    """Read only the dispatcher's exact attempt; never infer success from admission settlement."""
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
-            (params['run_id'], params['task_id'])).fetchone()
-        result = json.loads(row[0]) if row else {}
-        return result if result.get('claim_lock') == params['claim_lock'] else {}
+    """Read the exact attempt; an unreadable store is not an absent verdict."""
+    from hermes_cli.kanban_owner_recovery import PreadoptReceiptUnreadable, preadopt_exit_code
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.execute('BEGIN')
+            row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
+                (params['run_id'], params['task_id'])).fetchone()
+            result = json.loads(row[0]) if row else {}
+            if result and result.get('claim_lock') == params['claim_lock']:
+                return result
+            code = preadopt_exit_code(conn, params['task_id'], params['run_id'], params['claim_lock'], strict=True)
+            return {} if code is None else {'exit_code': code}
+    except (OSError, sqlite3.Error) as exc:
+        # Board open, snapshot, and result lookup can fail before the strict owner receipt read.
+        raise PreadoptReceiptUnreadable() from exc
 
 
 def worker_exit_code(path, params):
@@ -444,7 +471,9 @@ def _run_task_turns(agent, frame, history, context):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
                                         turn_author=KANBAN_TURN_AUTHOR)
-        return result.get('final_response', '')
+        # The goal loop treats bare strings as success and would judge a refusal again.
+        return {'response': result.get('final_response', ''), 'failed': bool(result.get('failed')),
+                'failure_reason': result.get('failure_reason')}
     run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,
         first_response=result.get('final_response', ''))

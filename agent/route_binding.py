@@ -102,6 +102,9 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     agent._config_context_length = None
     agent.model, agent.provider, agent.requested_provider = model, provider, provider
     agent.base_url, agent.api_mode = base_url, api_mode
+    # The new route did not come from worker preparation.
+    agent._prepared_fallback_http = False
+    agent._prepared_anthropic_headers = None
     # reasoning_content echo opt-in travels with the active provider; restore_primary_runtime reverts it.
     agent._reasoning_echo_flag = bool(entry.get("reasoning_echo", False))
     if hasattr(agent, "_transport_cache"):
@@ -225,9 +228,14 @@ def reinstall_primary_runtime(
     """Put ``agent`` back on its ``_primary_runtime`` snapshot ``rt`` and clear the fallback state."""
     from agent.agent_runtime_helpers import _rebind_primary_credential_pool
     reinstall_runtime_snapshot(agent, rt)
-    _rebind_primary_credential_pool(
-        agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
-    )
+    if rt.get("prepared_http") is True or "prepared_anthropic_headers" in rt:
+        # The prepared endpoint, credential, and headers are a unit. The generic
+        # pool rebind can immediately replace the rebuilt client and its destination.
+        agent._credential_pool = agent._credential_pool_entry_id = None
+    else:
+        _rebind_primary_credential_pool(
+            agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
+        )
     from agent.route_verdicts import restore_primary_route_verdicts
     restore_primary_route_verdicts(agent, rt)
     agent._explicit_route_api_key = agent._explicit_route_entry = None

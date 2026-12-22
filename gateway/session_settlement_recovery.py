@@ -4,7 +4,7 @@ import logging
 
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
-from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, StoreContention
 from storage_errors import is_disk_full_error
 
 logger = logging.getLogger(__name__)
@@ -224,11 +224,14 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
     lives only in memory. Retrying is exact: a write that committed before reporting failure is
     read back by ``finish_result``, and a failure after the commit (``settled`` set) never retries.
     A fence refusal (``AuthorityRefusal``) is not transient and is raised at once."""
+    preadopt = (captured or {}).get('_settle_preadopt') is not None
     for delay in (*_SETTLE_RETRY_DELAYS_S, None):
         try:
             return await _attempt(authority, live, ref, row, response, outcome, captured, settlement)
         except (OSError, *STORE_FAILURES) as exc:
-            if 'settled' in settlement or (delay is None and not is_disk_full_error(exc)):
+            if ('settled' in settlement
+                    or (preadopt and not isinstance(exc, StoreContention))
+                    or (delay is None and (preadopt or not is_disk_full_error(exc)))):
                 raise
             if delay is None:
                 break
@@ -345,10 +348,14 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             with live.event_stream.lock:
                 live.shown.pop(admission_id, None)  # its recovery decides what readers see now
             if settled is None:
-                kept = authority.pending_results.setdefault(admission_id, {
-                    'result': {'final_response': response, 'failed': outcome == 'failed'}, 'usage': {}})
-                if settlement.get('shown'):
-                    kept['shown'] = True  # a later /discard commits it without a second frame
+                if (captured or {}).get('_settle_preadopt') is not None:
+                    # Unproved refusal is not a captured result that /discard can commit.
+                    authority.pending_results.pop(admission_id, None)
+                else:
+                    kept = authority.pending_results.setdefault(admission_id, {
+                        'result': {'final_response': response, 'failed': outcome == 'failed'}, 'usage': {}})
+                    if settlement.get('shown'):
+                        kept['shown'] = True  # a later /discard commits it without a second frame
                 try:
                     status = await recover_failed_settlement(authority, row)
                 except AuthorityRefusal:

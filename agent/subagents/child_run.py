@@ -627,7 +627,8 @@ def _validate_child_output_schema(
     """Validate the final answer against the attached output_schema with ONE bounded retry. Schema-less children (no
     dict on ``child._delegate_output_schema``) take no branch here so their result entry stays byte-identical."""
     _output_schema = getattr(child, "_delegate_output_schema", None)
-    if not isinstance(_output_schema, dict):
+    # A managed transport refusal is terminal, not an answer to correct.
+    if not isinstance(_output_schema, dict) or result.get("failure_reason") == "managed_route_unsupported":
         return _SchemaOutcome(_output_schema, None, [], 0)
     from agent.subagents.output_schema import append_output_contract, build_retry_message, validate_output
     _first_text = result.get("final_response") or ""
@@ -661,13 +662,22 @@ def _validate_child_output_schema(
         except (TypeError, ValueError):
             pass
         _retry_messages = _retry_result.get("messages")
-        if isinstance(_retry_messages, list) and _history is not None:
+        # A pre-turn refusal returns the original history with no new user row.
+        _before_turn = _retry_result.get("turn_exit_reason") == "managed_route_before_turn"
+        if isinstance(_retry_messages, list) and _history is not None and not _before_turn:
             # A compaction inside the retry rewrites the history it was given: keep the first turn whole.
             # The loop exports where the correction turn starts; a steer inside it adds a later user row.
             _start = _retry_result.get("current_turn_user_idx")
             if not isinstance(_start, int):
                 _start = max((i for i, m in enumerate(_retry_messages) if m.get("role") == "user"), default=0)
             result["messages"] = _history + _retry_messages[_start:]
+        if _retry_result.get("failure_reason") == "managed_route_unsupported":
+            # The refusal supersedes the first turn's success. Keep the combined
+            # accounting and history, and never treat the diagnostic as output.
+            result.update(_retry_result, api_calls=result.get("api_calls", 0),
+                          messages=result.get("messages", _retry_messages),
+                          turn_exit_reason=_retry_result.get("turn_exit_reason"))
+            return _SchemaOutcome(_output_schema, None, [], 1)
         _schema_valid, _schema_errors = validate_output(_retry_text, _output_schema)
     return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 1)
 
@@ -782,6 +792,8 @@ def _build_result_entry(
         _failure_reason = result.get("failure_reason")
         if isinstance(_failure_reason, str) and _failure_reason:
             entry["failure_reason"] = _failure_reason
+            if _failure_reason == "managed_route_unsupported":
+                entry["failure_retryable"] = False
         # When the limit resets (and the plan window it hit): what a resume is scheduled from.
         _resets_at = result.get("failure_resets_at")
         if isinstance(_resets_at, (int, float)) and not isinstance(_resets_at, bool):

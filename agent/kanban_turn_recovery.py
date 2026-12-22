@@ -238,53 +238,31 @@ def worker_claim_is_live(
             "— no exact authority to re-prove, not retrying in place"
         )
         return False
-    now = _now()
     try:
         conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)
         try:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT status, worker_pid, current_run_id, claim_lock, claim_expires "
-                "FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-            if row is None:
-                return False
-            if (row["status"] or "") != "running":
-                return False
-            worker_pid = row["worker_pid"]
-            if verify_pid and worker_pid is not None and int(worker_pid) != os.getpid():
-                return False
-            # A running task with no run pointer is not proof of a live run: the
-            # dispatcher writes it on claim and clears it on release/end.
-            current_run_id = row["current_run_id"]
-            if current_run_id is None:
-                return False
-            if str(current_run_id) != run_id_env:
-                return False
-            if (row["claim_lock"] or "") != lock_env:
-                return False
-            if row["claim_expires"] is None or int(row["claim_expires"]) < now:
-                return False
-            run = conn.execute(
-                "SELECT ended_at, worker_pid, claim_expires FROM task_runs WHERE id = ?",
-                (int(current_run_id),),
-            ).fetchone()
-            if run is None:
-                return False
-            if run["ended_at"] is not None:
-                return False
-            run_pid = run["worker_pid"]
-            if verify_pid and run_pid is not None and int(run_pid) != os.getpid():
-                return False
-            if run["claim_expires"] is None or int(run["claim_expires"]) < now:
-                return False
-            return True
+            return claim_rows_live(conn, task_id, run_id_env, lock_env, verify_pid=verify_pid)
         finally:
             conn.close()
     except Exception:
         logger.warning("kanban claim check failed — not retrying in place", exc_info=True)
         return False
+
+
+def claim_rows_live(conn, task_id, run_id, claim_lock, *, verify_pid):
+    """One snapshot for recovery or the binding transaction. Sample time after any DB wait."""
+    row = conn.execute("""
+        SELECT t.current_run_id, t.claim_expires, r.claim_expires, t.worker_pid, r.worker_pid
+        FROM tasks t JOIN task_runs r ON r.id = t.current_run_id AND r.task_id = t.id
+        WHERE t.id = ? AND t.status = 'running' AND r.status = 'running' AND r.ended_at IS NULL
+          AND t.claim_lock = ? AND r.claim_lock = t.claim_lock
+    """, (task_id, claim_lock)).fetchone()
+    if row is None or str(row[0]) != str(run_id):
+        return False
+    now = _now()
+    if not all(type(expiry) is int and expiry >= now for expiry in row[1:3]):
+        return False
+    return not verify_pid or all(pid is None or pid == os.getpid() for pid in row[3:])
 
 
 def _truncate(text: str, limit: int = 300) -> str:
