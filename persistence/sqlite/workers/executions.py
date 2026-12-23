@@ -284,12 +284,17 @@ class SQLiteWorkerExecutionRepository:
         payload = {'provider': route.provider, 'base_url': route.base_url, 'billing_mode': route.billing_mode}
         self._value('session.billing_route', payload, epoch, execution_id, session_id, generation, sequence)
 
-    def set_latest_user_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, content: JsonValue, api_content: str) -> int:
-        return int(self._value('session.api_content', {'content': content, 'api_content': api_content}, epoch,
+    def set_latest_user_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, content: JsonValue, api_content: str, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> int:
+        payload: dict[str, Any] = {'content': content, 'api_content': api_content}
+        if display_metadata is not None:
+            payload['display_metadata'] = dict(display_metadata)
+        return int(self._value('session.api_content', payload, epoch,
                                execution_id, session_id, generation, sequence))
 
-    def set_message_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, content: JsonValue, api_content: str) -> int:
-        payload = {'row_id': row_id, 'content': content, 'api_content': api_content}
+    def set_message_api_content(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, row_id: MessageId, content: JsonValue, api_content: str, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> int:
+        payload: dict[str, Any] = {'row_id': row_id, 'content': content, 'api_content': api_content}
+        if display_metadata is not None:
+            payload['display_metadata'] = dict(display_metadata)
         return int(self._value('session.message_api_content', payload, epoch, execution_id, session_id, generation,
                                sequence))
 

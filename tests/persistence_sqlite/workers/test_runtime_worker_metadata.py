@@ -157,3 +157,17 @@ def test_a_row_rewrite_merges_display_metadata_through_the_worker_like_direct(wo
         stored[sid] = {k: v for k, v in meta.items() if k != REACTIONS_METADATA_KEY}
         assert [r['emoji'] for r in meta[REACTIONS_METADATA_KEY]] == ['👍']
     assert stored['owned'] == stored['direct'] == {'keep': 1, 'withheld_prompt': 'x'}
+
+
+def test_api_content_write_merges_display_metadata_without_clearing_sidecar(worker):
+    persistence, store = worker
+    holder = persistence.holder()
+    append_message(holder, 'owned', 'user', 'visible', display_metadata={'keep': 1})
+    assert store.set_latest_user_api_content(
+        'owned', 'visible', 'wire-only', display_metadata={'typed_ask': 'q'}) == 1
+    with holder._read_ctx() as conn:
+        api_content, metadata = conn.execute(
+            'SELECT api_content, display_metadata FROM messages WHERE session_id=?', ('owned',)).fetchone()
+    assert api_content == 'wire-only'
+    assert '"keep": 1' in metadata or '"keep":1' in metadata
+    assert 'typed_ask' in metadata
