@@ -35,3 +35,34 @@ def test_unattended_unlock_is_off_when_the_file_is_not_configured():
     backend = BitwardenLoginBackend.__new__(BitwardenLoginBackend)
     backend.cfg = {}
     assert backend.try_unattended_unlock() is False
+
+
+def test_unattended_fill_uses_one_item_read_for_password_and_otp():
+    from agent.vault_backends.bitwarden import BitwardenLoginBackend
+
+    backend = BitwardenLoginBackend({"unattended_password_file": "/unused"})
+    item = {
+        "id": "item-1", "type": 1, "login": {
+            "username": "bot", "password": "from-item", "totp": "JBSWY3DPEHPK3PXP",
+            "uris": [{"uri": "https://example.test/login"}],
+        },
+    }
+    calls = []
+
+    def fake_run(*args):
+        calls.append(args)
+        if args == ("get", "item", "item-1"):
+            return __import__("json").dumps(item)
+        if args == ("sync",):
+            return ""
+        raise AssertionError(args)
+
+    backend._run = fake_run
+    backend.is_unlocked = lambda: True
+    with backend.fill_context():
+        meta = backend.get_meta("bw:item-1")
+        assert meta is not None
+        assert backend.resolve_password("bw:item-1") == "from-item"
+        assert backend.resolve_otp("bw:item-1")
+    assert ("get", "password", "item-1") not in calls
+    assert ("get", "totp", "item-1") not in calls

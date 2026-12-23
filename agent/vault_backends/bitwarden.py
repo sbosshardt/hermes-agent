@@ -14,7 +14,8 @@ import logging
 import os
 import shutil
 import subprocess
-from contextlib import nullcontext
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -22,7 +23,7 @@ from agent.secret_sources.base import run_cli, scrub_ansi
 from agent.vault_backends import unlock as _unlock
 from agent.vault_backends.base import LoginBackend, UnlockRequired, run_with_secret_env
 from agent.vault_backends.unattended import private_path, profile_lock, read_password
-from agent.vault_store import VaultItemMeta, normalize_origin
+from agent.vault_store import VaultItemMeta, normalize_origin, normalize_otp_secret, totp_now
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class BitwardenLoginBackend(LoginBackend):
 
     def __init__(self, cfg: Optional[dict] = None):
         self.cfg = cfg or {}
+        self._fill_snapshot: ContextVar[dict[str, dict] | None] = ContextVar("bw_fill_snapshot", default=None)
 
     def _bw(self) -> Path:
         from hermes_cli.profiles_run_elsewhere import run_elsewhere_refusal
@@ -77,8 +79,19 @@ class BitwardenLoginBackend(LoginBackend):
                 return False
         return True
 
+    @contextmanager
     def fill_context(self):
-        return profile_lock() if self.cfg.get("unattended_password_file") else nullcontext()
+        if not self.cfg.get("unattended_password_file"):
+            yield
+            return
+        with profile_lock():
+            snapshot: dict[str, dict] = {}
+            token = self._fill_snapshot.set(snapshot)
+            try:
+                yield
+            finally:
+                snapshot.clear()
+                self._fill_snapshot.reset(token)
 
     def _account_is_expected(self) -> bool:
         expected = str(self.cfg.get("account_email") or "").strip().lower()
@@ -159,38 +172,69 @@ class BitwardenLoginBackend(LoginBackend):
         if self.cfg.get("unattended_password_file"):
             self._run("sync")
         raw = json.loads(self._run("list", "items") or "[]")
-        out: list[VaultItemMeta] = []
-        for item in raw if isinstance(raw, list) else []:
-            if item.get("type") != 1 or not isinstance(item.get("login"), dict):
+        return [meta for item in raw if (meta := self._item_meta(item)) is not None] if isinstance(raw, list) else []
+
+    def _item_meta(self, item: object) -> Optional[VaultItemMeta]:
+        if not isinstance(item, dict) or item.get("type") != 1 or not isinstance(item.get("login"), dict):
+            return None
+        login = item["login"]
+        uris = login.get("uris")
+        if not isinstance(uris, list):
+            return None
+        origins: list[str] = []
+        for uri in uris:
+            if not isinstance(uri, dict) or uri.get("match") == 5:
                 continue
-            login = item["login"]
-            origins: list[str] = []
-            for uri in login.get("uris") or []:
-                if uri.get("match") == 5:  # Bitwarden URI match "Never": not a fill target
-                    continue
-                try:
-                    origin = normalize_origin(str(uri.get("uri") or ""))
-                except Exception:
-                    continue
-                if origin and origin not in origins:
-                    origins.append(origin)
-            if not origins:
+            try:
+                origin = normalize_origin(str(uri.get("uri") or ""))
+            except Exception:
                 continue
-            username = str(login.get("username") or "").strip() or None
-            # Fill targets are browser pages, so app URIs (androidapp:// etc.) never widen
-            # the fill set; an app-URI-only item keeps its single origin exactly as before.
-            web_origins = tuple(o for o in origins if o.startswith(("http://", "https://"))) or (origins[0],)
-            out.append(VaultItemMeta(
-                id=f"{self.prefix}{item.get('id')}", kind="login", label=str(item.get("name") or origins[0]),
-                origin=origins[0], created_at=str(item.get("creationDate") or ""),
-                identifier_type="username" if username else None, identifier=username,
-                allowed_origins=web_origins, has_otp=bool(login.get("totp"))))
-        return out
+            if origin and origin not in origins:
+                origins.append(origin)
+        if not origins:
+            return None
+        username = str(login.get("username") or "").strip() or None
+        web_origins = tuple(o for o in origins if o.startswith(("http://", "https://"))) or (origins[0],)
+        return VaultItemMeta(
+            id=f"{self.prefix}{item.get('id')}", kind="login", label=str(item.get("name") or origins[0]),
+            origin=origins[0], created_at=str(item.get("creationDate") or ""),
+            identifier_type="username" if username else None, identifier=username,
+            allowed_origins=web_origins, has_otp=bool(login.get("totp")))
 
     def get_meta(self, handle: str) -> Optional[VaultItemMeta]:
+        snapshot = self._fill_snapshot.get()
+        if snapshot is not None:
+            snapshot.clear()
+            item_id = handle.removeprefix(self.prefix)
+            if item_id == handle or not item_id or item_id.startswith("-"):
+                return None
+            self._run("sync")
+            try:
+                item = json.loads(self._run("get", "item", item_id))
+            except (ValueError, TypeError):
+                raise RuntimeError("Bitwarden returned invalid item metadata") from None
+            if not isinstance(item, dict) or item.get("id") != item_id or item.get("deletedDate"):
+                return None
+            meta = self._item_meta(item)
+            if meta is not None:
+                snapshot[handle] = item["login"]
+            return meta
         return next((m for m in self.list_items() if m.id == handle), None)
 
+    def _checked_login(self, snapshot: dict[str, dict], handle: str) -> dict:
+        if not self.is_unlocked():
+            raise UnlockRequired(self)
+        if handle not in snapshot:
+            raise RuntimeError("Bitwarden item was not checked within this fill")
+        return snapshot[handle]
+
     def resolve_password(self, handle: str) -> str:
+        snapshot = self._fill_snapshot.get()
+        if snapshot is not None:
+            password = self._checked_login(snapshot, handle).get("password")
+            if not isinstance(password, str) or not password:
+                raise RuntimeError("Bitwarden item has no usable password")
+            return password
         if self.cfg.get("unattended_password_file"):
             self._run("sync")
         return self._run("get", "password", handle[len(self.prefix):]).rstrip("\r\n")
@@ -198,6 +242,10 @@ class BitwardenLoginBackend(LoginBackend):
     def resolve_otp(self, handle: str) -> Optional[str]:
         # `bw get totp <id>` mints the current code from the item's TOTP seed; "No TOTP available" otherwise.
         try:
+            snapshot = self._fill_snapshot.get()
+            if snapshot is not None:
+                seed = self._checked_login(snapshot, handle).get("totp")
+                return totp_now(normalize_otp_secret(seed)) if isinstance(seed, str) and seed.strip() else None
             if self.cfg.get("unattended_password_file"):
                 self._run("sync")
             code = self._run("get", "totp", handle[len(self.prefix):]).strip()
