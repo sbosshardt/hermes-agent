@@ -48,7 +48,7 @@ Compared the export helpers, maintenance contract, portability parity, unanswere
 - Required carry: `3a6054e7d72`. It forwards the existing registry field. Do not drop the plugin keyword; that restores the 420-second caller cutoff. The plugin declares 1300 seconds for research and 15 seconds for status.
 - Display carry: `c2fbe1630c1`. Telegram progress becomes `Researching` plus the query, not the raw tool name. Other languages fall back to the English catalog.
 - Upstream [#141862](https://github.com/NousResearch/hermes-agent/issues/141862) and [#142056](https://github.com/NousResearch/hermes-agent/pull/142056) are still open. The PR targets the old `hermes_cli/plugins.py` layout, so do not cherry-pick it onto v1.0.8. Port these two commits instead.
-- The telescope icon is a plugin-only edit at `/home/hermes/.local/share/hermes-plugins/researcher-handoff/__init__.py`. That directory is not a Git repo and is not part of these commits. `researcher_status` keeps the microscope icon.
+- The microscope icon stays in the deployed plugin file, outside these commits. A telescope was tried and reverted; both research tools keep 🔬.
 - Focused tests passed: 2 timeout tests and 1 label test. The live process has not been restarted.
 
 ## Not in this repo
