@@ -90,6 +90,8 @@ def test_known_refusal_settles_on_owner_board_without_launch(refusal, reason, ex
         f.conn, f.params["task_id"], f.params["run_id"], f.params["claim_lock"]) == expected
     assert kanban_owner_recovery.preadopt_reclaim_deferred(f.conn, f.params["task_id"])
     assert kb.get_task(f.conn, f.params["task_id"]).status == "running"
+    from gateway.session_kanban import worker_result
+    assert worker_result(f.board, f.params) == {"exit_code": expected}
 
 
 def test_stale_board_lease_does_not_settle_or_retire(refusal):

@@ -394,12 +394,26 @@ def _bound_claim_is_live(context):
 
 
 def worker_result(path, params):
-    """Read only the dispatcher's exact attempt; never infer success from admission settlement."""
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
-            (params['run_id'], params['task_id'])).fetchone()
-        result = json.loads(row[0]) if row else {}
-        return result if result.get('claim_lock') == params['claim_lock'] else {}
+    """Read the exact attempt. A known pre-adoption receipt is that verdict.
+
+    An unreadable board is not an absent verdict: the submitter waits, and the
+    dispatcher holds the claim, instead of booking a generic exit 1.
+    """
+    from hermes_cli.kanban_owner_recovery import PreadoptReceiptUnreadable, preadopt_exit_code
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.execute('BEGIN')
+            row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
+                (params['run_id'], params['task_id'])).fetchone()
+            result = json.loads(row[0]) if row else {}
+            if result and result.get('claim_lock') == params['claim_lock']:
+                return result
+            code = preadopt_exit_code(conn, params['task_id'], params['run_id'], params['claim_lock'], strict=True)
+            return {} if code is None else {'exit_code': code}
+    except PreadoptReceiptUnreadable:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise PreadoptReceiptUnreadable() from exc
 
 
 def worker_exit_code(path, params):

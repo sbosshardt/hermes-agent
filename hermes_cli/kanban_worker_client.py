@@ -88,7 +88,7 @@ async def run(params, board_db):
                     f' (HTTP {status})' if status else '')
                 raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
-            return _exit_code(receipt, params, board_db)
+            return await _read_terminal_exit(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
@@ -127,6 +127,26 @@ async def _await_receipt(client, params, board_db, claim):
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt
+
+
+_RESULT_RECEIPT_WAIT_S = 5.0
+
+
+async def _read_terminal_exit(receipt, params, board_db):
+    """The exact exit, including a pre-adoption receipt. Unreadable means no trailer."""
+    from hermes_cli.kanban_owner_recovery import PreadoptReceiptUnreadable
+    deadline = time.monotonic() + _RESULT_RECEIPT_WAIT_S
+    while True:
+        try:
+            return await asyncio.to_thread(_exit_code, receipt, params, board_db)
+        except PreadoptReceiptUnreadable:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(min(0.5, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            print('Kanban owner receipt unreadable; deferring verdict to dispatcher', file=sys.stderr)
+            return None
 
 
 def _exit_code(receipt, params, board_db):
