@@ -3,12 +3,15 @@
 - Baseline: upstream tag `v1.0.0`, peeled `2e0157dd930767521e3f9ed1a7f61a7b59a0576d`
 - Published branch: `execreations`
 - Previous published tip: `653737dc0f3f1fdf2b522828aa4c88294b073bdc` on `backup/pre-v100-execreations-20261223`
-- Running gateway: the separate worktree at `0318d7e8139ea62aa0e262291619204042ed8d61`. The test commit below is not in that process. It does not require a restart.
+- Running gateway: separate worktree still checked out at `0318d7e8139ea62aa0e262291619204042ed8d61`. Its three repaired source files match the commits below, but that worktree is not those commits. Restart is required before the live process loads them.
 - Last refreshed: 2026-12-23
 
 ## Active carries above v1.0.0
 
 These are the local commits on the published line. Retire a carry only when the same behavior passes on pristine `v1.0.0`. A failure that also fails there is not a local regression.
+
+- `c2fbe1630c1` feat(display): label researcher_research as Researching
+- `3a6054e7d72` fix(plugins): forward execution_timeout from register_tool
 
 - `63c787816e4` fix: carry memory wording, title fallback, and fresh-turn stale reset
 - `36e880e4d8d` fix(session): forward worker display_metadata on api-content writes
@@ -37,6 +40,16 @@ Compared the export helpers, maintenance contract, portability parity, unanswere
 
 - Export contract and the concurrent quarantine case passed on both trees. The old 67-versus-73 export gap is closed. The earlier candidate-only quarantine failure did not reproduce.
 - Two vault prompt cases failed only on the patched tree. The locked test double had no `try_unattended_unlock`, so the carried path reported `unlock_failed` before the prompt. `3053f71cea9` makes that double return false. The file then passed, 6 tests. The fail-closed product path is unchanged.
+
+## Researcher handoff, 2026-12-23
+
+`researcher-handoff` 1.2.0 passes `execution_timeout` into `PluginContext.register_tool()`. v1.0.0 and v1.0.8 (`a6a705983d`) reject that keyword, so the plugin fails to load and both `researcher_research` and `researcher_status` stay missing.
+
+- Required carry: `3a6054e7d72`. It forwards the existing registry field. Do not drop the plugin keyword; that restores the 420-second caller cutoff. The plugin declares 1300 seconds for research and 15 seconds for status.
+- Display carry: `c2fbe1630c1`. Telegram progress becomes `Researching` plus the query, not the raw tool name. Other languages fall back to the English catalog.
+- Upstream [#141862](https://github.com/NousResearch/hermes-agent/issues/141862) and [#142056](https://github.com/NousResearch/hermes-agent/pull/142056) are still open. The PR targets the old `hermes_cli/plugins.py` layout, so do not cherry-pick it onto v1.0.8. Port these two commits instead.
+- The telescope icon is a plugin-only edit at `/home/hermes/.local/share/hermes-plugins/researcher-handoff/__init__.py`. That directory is not a Git repo and is not part of these commits. `researcher_status` keeps the microscope icon.
+- Focused tests passed: 2 timeout tests and 1 label test. The live process has not been restarted.
 
 ## Not in this repo
 
