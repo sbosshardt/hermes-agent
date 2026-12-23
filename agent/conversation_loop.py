@@ -1848,6 +1848,10 @@ def run_conversation(
     from agent.message_metadata import turn_token_scope
     from tools.vision_tools_history_budget import native_turn_images
 
+    # A latched provider streak must not short-circuit a fresh user turn; retries
+    # inside this turn still accumulate against the same give-up threshold.
+    from agent.chat_completion_helpers import _reset_stale_streak
+    _reset_stale_streak(agent)
     preload_turn_completion_modules()
     agent._hold_silence_reply = hold_silence_reply is True
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
