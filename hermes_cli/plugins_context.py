@@ -326,8 +326,10 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         check_fn: Callable | None = None, requires_env: list | None = None, is_async: bool = False,
         description: str = "", emoji: str = "", override: bool = False,
         default_platforms: tuple[str, ...] | list[str] = (),
+        execution_timeout: float | None = None,
     ) -> Optional[PluginRegistration]:
-        """Register a tool in the global registry and track it as plugin-provided. ``default_platforms``
+        """Register a tool in the global registry and track it as plugin-provided. ``execution_timeout``
+        is forwarded so the executor honors that bound instead of the generic deadline. ``default_platforms``
         names the platforms the tool's toolset is on for until the user saves a choice in ``hermes tools``
         (empty: every platform, which keeps the whole toolset on everywhere — a toolset is scoped only when
         every tool in it names platforms, to their union); a tool that only works on one platform should not
@@ -353,6 +355,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
             requires_env=requires_env, is_async=is_async, description=description, emoji=emoji,
             override=override, scope=scope, default_platforms=default_platforms,
+            execution_timeout=execution_timeout,
         )
         registered = registry.snapshot_registration(name, scope=scope)
         handle = None
