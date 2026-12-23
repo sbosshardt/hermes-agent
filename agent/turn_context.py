@@ -719,6 +719,10 @@ def _bind_turn_identity(
     agent._relay_pending_turn_id = None
     agent._current_turn_id = turn_id
     agent._current_api_request_id = ""
+    from agent.auto_recall_observation import cleanup
+    cleanup(agent)
+    agent._last_auto_recall_observation = None
+    agent._auto_recall_context = ""
     # Tripwire: warn when this turn starts before the previous turn-end persist
     # (concurrent turns interleave transcript writes). Cleared in _persist_session.
     from agent.agent_runtime_helpers import note_turn_start
@@ -1193,6 +1197,8 @@ def _memory_turn_start_and_prefetch(
     """Notify memory providers of the new turn, then prefetch external memory once
     before the tool loop (skipped on trivial prompts with no semantic signal).
     Returns the prefetch text (``""`` when nothing was injected)."""
+    agent._last_auto_recall_observation = None
+    agent._auto_recall_context = ""
     if not agent._memory_manager:
         return ""
     _query = _memory_query_text(original_user_message)
@@ -1207,10 +1213,35 @@ def _memory_turn_start_and_prefetch(
             previous_message=previous_message,
         )
     ext_prefetch_cache = ""
-    with suppress(Exception):
-        if not is_trivial_prompt(_query):
+    if not is_trivial_prompt(_query):
+        try:
+            if not agent._memory_manager.wait_for_session_boundary():
+                return ""
+        except Exception:
+            return ""
+        started = time.monotonic()
+        failure_reason = ""
+        try:
             prefetched = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id)
             ext_prefetch_cache = prefetched if isinstance(prefetched, str) and prefetched.strip() else ""
+            if not ext_prefetch_cache:
+                failure_reason = "empty_result"
+        except Exception as exc:
+            ext_prefetch_cache = ""
+            failure_reason = type(exc).__name__
+        latency_ms = max(0, round((time.monotonic() - started) * 1000))
+        agent._auto_recall_context = ext_prefetch_cache
+        agent._last_auto_recall_observation = {
+            "mode": "prefetch", "attempted": True, "success": bool(ext_prefetch_cache),
+            "latency_ms": latency_ms, "context_chars": len(ext_prefetch_cache),
+            "failure_reason": failure_reason,
+        }
+        updater = getattr(getattr(agent, "_session_db", None), "update_auto_recall_metrics", None)
+        if getattr(agent, "_session_db_created", False) and updater is not None:
+            try:
+                updater(agent.session_id, attempts=1, failures=bool(failure_reason), latency_ms=latency_ms)
+            except Exception:
+                logger.warning("Auto-recall metrics persistence failed")
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:
@@ -1640,11 +1671,17 @@ def build_api_messages(
     beyond the sidecar stamp, and the system prompt is built ONCE per session and
     replayed verbatim."""
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
+    from agent.auto_recall_observation import bind, cleanup
     from agent.conversation_loop import _clone_message_for_send
     from agent.replay_cleanup import canonicalize_replay_history
 
-    has_current = isinstance(current_turn_user_idx, int) and 0 <= current_turn_user_idx < len(messages)
+    cleanup(agent)
+    has_current = isinstance(current_turn_user_idx, int) and not isinstance(current_turn_user_idx, bool) and 0 <= current_turn_user_idx < len(messages)
     current_turn_message = messages[current_turn_user_idx] if has_current else None
+    expected_current_content = compose_user_api_content(
+        current_turn_message.get("content") if isinstance(current_turn_message, dict) else None,
+        ext_prefetch_cache, plugin_user_context,
+    )
     overlay = None if has_current else _request_context_row(agent, messages, plugin_user_context or ext_prefetch_cache)
 
     # Replay consumers canonicalize the persisted prefix on read; the request copy must
@@ -1661,6 +1698,7 @@ def build_api_messages(
     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
 
     api_messages = []
+    current_api_msg = None
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.
     root = len(canonical_messages) - (len(messages) - split) if has_current else len(canonical_messages)
@@ -1683,6 +1721,7 @@ def build_api_messages(
         # Inject ephemeral context (memory prefetch + pre_llm_call user hooks)
         # at API time only; `messages` is untouched beyond the api_content stamp.
         if msg is current_turn_message and msg.get("role") == "user":
+            current_api_msg = api_msg
             if isinstance(_api_content, str) and _api_content:
                 # Reuse the prologue's stamp so sidecar and wire cannot drift
                 # and every pass this turn sends identical bytes.
@@ -1750,4 +1789,6 @@ def build_api_messages(
         effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
     if effective_system:
         api_messages = [{"role": "system", "content": effective_system}] + api_messages
+    position = next((i for i, row in enumerate(api_messages) if row is current_api_msg), -1)
+    bind(agent, api_messages, position, selected=ext_prefetch_cache, composed=expected_current_content)
     return api_messages, effective_system
