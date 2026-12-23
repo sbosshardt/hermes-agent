@@ -359,7 +359,7 @@ _PRIMARY_ARGS = {
     "browser_click": "ref", "browser_type": "text", "image_generate": "prompt", "text_to_speech": "text",
     "vision_analyze": "question", "skill_view": "name", "skills_list": "category", "cronjob_manage": "action",
     "execute_code": "code", "browser_exec": "code", "delegate_task": "goal",
-    "skill_manage": "name",
+    "skill_manage": "name", "researcher_research": "query",
 }
 _FALLBACK_PREVIEW_KEYS = ("query", "text", "command", "path", "name", "prompt", "code", "goal")
 
@@ -533,7 +533,7 @@ _TOOL_VERB_TOOLS: frozenset[str] = frozenset({
     "read_file", "write_file", "patch", "search_files", "terminal", "execute_code",
     "image_generate", "video_generate", "text_to_speech", "vision_analyze", "session_search",
     "skill_view", "skills_list", "skill_manage", "delegate_task", "cronjob_manage", "clarify",
-    "memory", "todo_list",
+    "memory", "todo_list", "researcher_research",
 })
 
 

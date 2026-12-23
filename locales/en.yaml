@@ -3496,6 +3496,7 @@ display:
     clarify: "Asking"
     memory: "Updating memory"
     todo_list: "Updating tasks"
+    researcher_research: "Researching"
   verb_connector:
     search: " for "
     default: " "
