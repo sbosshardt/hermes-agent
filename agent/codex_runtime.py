@@ -808,6 +808,9 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
                               turn_id: Any = None) -> dict[str, Any]:
     """Hand the turn to a ``codex app-server`` subprocess and project its events into ``messages``.
     Returns the chat_completions result shape. The user message is ALREADY in ``messages`` — never append it again."""
+    from agent.managed_route import managed_route_failure
+    if refusal := managed_route_failure(agent, messages, app_server=True):
+        return refusal
     # Defense in depth for compression.checkpoint_required: agent init refuses the combination, but
     # api_mode is mutable. Explicit-True check matches compress_context().
     if getattr(agent, "compression_checkpoint_required", False) is True:

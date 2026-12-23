@@ -19,6 +19,7 @@ from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholde
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
 from agent.iteration_budget import allows_another_model_call
+from agent.managed_route import managed_route_failure
 from agent.message_metadata import append_message, without_persistence_fields
 from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, _estimate_tools_tokens_rough
@@ -1584,6 +1585,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
     while s.retry_count < s.max_retries:
+        if refusal := managed_route_failure(agent, s.messages, getattr(s, "api_call_count", 0)):
+            return refusal
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result
@@ -1626,6 +1629,8 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
+    if refusal := managed_route_failure(agent, s.messages, getattr(s, "api_call_count", 0)):
+        return refusal
     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
 
 
@@ -1697,6 +1702,10 @@ def _run_conversation_turn(
     agent._held_transforms = held_stream_transforms()
     agent._hold_stream = bool(agent._held_transforms)
 
+    # Judge the resolved wire before context restore or provider recovery can replace it.
+    if refusal := managed_route_failure(agent, conversation_history or []):
+        return dict(refusal, turn_exit_reason="managed_route_before_turn")
+
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
     try:
         _ctx = build_turn_context(
@@ -1749,6 +1758,8 @@ def _run_conversation_turn(
     if _prelude_action == "return":
         return _prelude_result
     while _prelude_action != "break" and allows_another_model_call(agent, s.api_call_count):
+        if refusal := managed_route_failure(agent, s.messages, s.api_call_count):
+            return refusal
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
         _run_phase(prepare_iteration, agent, s)
