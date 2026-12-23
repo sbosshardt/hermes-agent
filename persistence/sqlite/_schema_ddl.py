@@ -257,6 +257,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_revision INTEGER NOT NULL DEFAULT 0,
     prompt_cache_clock TEXT,
     project_id TEXT,
+    auto_recall_attempt_count INTEGER NOT NULL DEFAULT 0,
+    auto_recall_success_count INTEGER NOT NULL DEFAULT 0,
+    auto_recall_failure_count INTEGER NOT NULL DEFAULT 0,
+    auto_recall_total_latency_ms INTEGER NOT NULL DEFAULT 0,
+    auto_recall_min_latency_ms INTEGER,
+    auto_recall_max_latency_ms INTEGER,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );

@@ -213,6 +213,51 @@ def _optional_display_metadata(payload, required):
     return metadata
 
 
+def _nonnegative_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def worker_auto_recall_metrics(holder, conn, session_id, payload):
+    """UPDATE an existing session only. A missing row is a refusal, not a new session."""
+    if set(payload) != {'attempts', 'failures', 'latency_ms'}:
+        raise AuthorityRefusal('invalid_params')
+    attempts, failures, latency_ms = payload['attempts'], payload['failures'], payload['latency_ms']
+    if isinstance(attempts, (int, float)) and not isinstance(attempts, bool) and attempts < 0:
+        return {'value': None}
+    count = _nonnegative_int(attempts)
+    failed = min(count, _nonnegative_int(failures))
+    if not count:
+        count = max(1, _nonnegative_int(failures), int(latency_ms is not None))
+        failed = min(count, _nonnegative_int(failures))
+    if not count:
+        return {'value': None}
+    latency = None if latency_ms is None else _nonnegative_int(latency_ms)
+    changed = conn.execute(
+        """UPDATE sessions SET
+           auto_recall_attempt_count = auto_recall_attempt_count + ?,
+           auto_recall_success_count = auto_recall_success_count + ?,
+           auto_recall_failure_count = auto_recall_failure_count + ?,
+           auto_recall_total_latency_ms = auto_recall_total_latency_ms + COALESCE(?, 0),
+           auto_recall_min_latency_ms = CASE WHEN ? IS NULL THEN auto_recall_min_latency_ms
+               WHEN auto_recall_min_latency_ms IS NULL THEN ?
+               ELSE MIN(auto_recall_min_latency_ms, ?) END,
+           auto_recall_max_latency_ms = CASE WHEN ? IS NULL THEN auto_recall_max_latency_ms
+               WHEN auto_recall_max_latency_ms IS NULL THEN ?
+               ELSE MAX(auto_recall_max_latency_ms, ?) END
+           WHERE id = ?""",
+        (count, count - failed, failed, latency, latency, latency, latency,
+         latency, latency, latency, session_id),
+    ).rowcount
+    if changed != 1:
+        raise AuthorityRefusal('not_found')
+    return {'value': None}
+
+
 def worker_user_content(holder, conn, session_id, payload):
     """Rewrite ONE active user row of this session, same guards as the store's ``set_user_message_content``."""
     if set(payload) - {'display_metadata'} != {'row_id', 'content'}:
@@ -238,6 +283,7 @@ WORKER_LIFECYCLE_HANDLERS = {
     'session.billing_route': worker_billing_route,
     'session.api_content': worker_api_content,
     'session.message_api_content': worker_message_api_content,
+    'session.auto_recall_metrics': worker_auto_recall_metrics,
     'session.user_content': worker_user_content,
     'session.create': worker_create,
     'session.end': worker_end,

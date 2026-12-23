@@ -169,6 +169,8 @@ SESSION_ROW_COLUMNS: tuple[str, ...] = (
     "compression_ineffective_count", "compression_recovery_deadline", "compression_overload_streak", "profile_name",
     "transport_profile", "rewind_count", "archived", "auto_archived", "pinned", "hidden", "last_read_at",
     "tool_names", "transcript_revision", "prompt_cache_clock", "project_id",
+    "auto_recall_attempt_count", "auto_recall_success_count", "auto_recall_failure_count",
+    "auto_recall_total_latency_ms", "auto_recall_min_latency_ms", "auto_recall_max_latency_ms",
 )
 
 #: The columns a ``compact_rows`` listing does not read.
