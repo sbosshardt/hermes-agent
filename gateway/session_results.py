@@ -79,7 +79,8 @@ def prepare_result(row, response, outcome, result=None):
         result = {**result, 'result': value}
     # Compact before redacting, so the walk covers this turn's output, not every earlier turn.
     from session_rules.results import compact_result
-    return outcome, _redacted(compact_result(result, user_message=row['payload'].get('text')))
+    stored = {k: v for k, v in result.items() if k != "_settle_preadopt"}
+    return outcome, _redacted(compact_result(stored, user_message=row["payload"].get("text")))
 
 
 def finish_result(store, *, epoch, row, response, outcome, result=None, prepared=None, transfers=None):
@@ -110,9 +111,13 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
     if notice is None and (refusal := gateway_refusal_boundary(result, outcome)) is not None:
         notice, display_metadata = refusal
     boundary = None if notice is None else TurnBoundary(
-        notice=notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata)
-    settled = store.admissions.settle(epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
-                                      outcome=outcome, result=stored, transfers=transfers, boundary=boundary)
+        notice=notice, replace_after=row.get("transcript_mark"), display_metadata=display_metadata)
+    settle_refusal = (result or {}).get("_settle_preadopt")
+    if settle_refusal is not None:
+        settled = settle_refusal(store, row, epoch, stored, transfers, boundary)
+    else:
+        settled = store.admissions.settle(epoch=epoch, admission_id=row["admission_id"], generation=row["generation"],
+                                          outcome=outcome, result=stored, transfers=transfers, boundary=boundary)
     from gateway.reply_delivery import reconcile_local_replies
     if 'local_automation_v1' in row['payload']:
         reconcile_local_replies(store, stored['result'].get('session_id') or row['target_session_id'])

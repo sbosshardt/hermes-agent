@@ -5,6 +5,7 @@ Each verb is one ``AuthorityState.transaction``: the authority state and the sib
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
@@ -21,6 +22,23 @@ from .admissions_results import close_discarded_turn, compact_result, encode_res
 CLAIM_FAILPOINT = "admissions.between-generation-and-start"
 #: Failpoint between worker retirement and the terminal writes in settle and resolve_unknown.
 SETTLE_FAILPOINT = "admissions.between-retire-and-terminal"
+
+
+def _require_unadopted(authority, row, epoch, generation, outcome, reservation, check) -> None:
+    """The reference mirror of the registered-reservation fence. ``secret_digest`` is ``adoption_digest``."""
+    if reservation is None:
+        return
+    execution, physical, digest = reservation
+    lineage = row.get("lineage") or [row["target_session_id"]]
+    worker = authority["workers"].get(execution)
+    if (outcome != "failed" or execution != "admission-worker:" + row["admission_id"]
+            or physical not in {row["target_session_id"], lineage[-1]}
+            or worker is None or worker["status"] != "registered" or worker["session_id"] != physical
+            or worker["owner_epoch"] != epoch or worker["generation"] != generation
+            or worker.get("kind") != "compute" or worker.get("secret_digest") != digest):
+        raise AuthorityRefusal("stale_generation")
+    if check is not None:
+        check()
 
 
 class AdmissionWritesMixin:
@@ -96,14 +114,18 @@ class AdmissionWritesMixin:
             return rows.record(row)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: str, result: Mapping[str, Any] | None = None,
-               transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None) -> AdmissionRecord:
-        if outcome not in ("completed", "interrupted", "rejected", "failed"):
+               transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None,
+               unadopted_reservation: tuple[str, str, str] | None = None,
+               check_unadopted: Callable[[], None] | None = None) -> AdmissionRecord:
+        if outcome not in ("completed", "interrupted", "rejected", "failed") or (
+                check_unadopted is not None and unadopted_reservation is None):
             raise AuthorityRefusal("invalid_params")
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
             state.require_epoch(authority, epoch)
             row = rows.current_claim(authority, staged.scope, epoch, admission_id, generation)
+            _require_unadopted(authority, row, epoch, generation, outcome, unadopted_reservation, check_unadopted)
             target = row["target_session_id"]
             members = rows.execution_rows(authority, row)
             rows.retire_workers(authority, row, epoch)

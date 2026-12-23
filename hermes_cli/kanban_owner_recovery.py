@@ -257,14 +257,11 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
 def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     """True when a reclaim path must leave this task alone.
 
-    The pause protects the effects of an attempt that may still be in flight, and stops
-    holding the claim as soon as nothing can still be executing it. A run whose bound
-    interpreter is dead stays the crash sweep's alone (``crash_sweep=True``), so it is booked
-    ``crashed`` and re-queued once rather than ``reclaimed`` by whichever path ticks first. A
-    run that never bound one is released by any path once ``owner_attempt_provably_over``:
-    the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
-    only override and it needs the ``worker_bound`` event that run never wrote.
+    A known pre-adoption refusal keeps the claim until its receipt can be read. Reclaiming
+    it as a crash would launch another worker for an attempt that already failed.
     """
+    if preadopt_reclaim_deferred(conn, task_id):
+        return True
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
@@ -285,7 +282,7 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     return owner_reclaim_blocked(conn, task_id, crash_sweep=signalled)
 
 
-def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
+def managed_run_exit_code(conn, task_id, worker_pid, claim_lock, *, include_preadopt=True):
     """The exit code a managed run's authority recorded for the task's CURRENT run, else None.
 
     Managed interpreters are children of the authority, not the dispatcher, so their result is
@@ -293,7 +290,8 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     reaped here). It speaks for the run only under the same claim and from a pid of this run:
     the dispatcher's own worker, or the owner-side interpreter ``worker_bound`` recorded under
     that claim — ``session_kanban._record_worker_result`` writes the interpreter's pid, never the
-    spawned submitter's ``tasks.worker_pid``."""
+    spawned submitter's ``tasks.worker_pid``. A known refusal before adoption has no
+    ``worker_result``; its owner receipt is the verdict instead of a later launch."""
     def latest(kind):
         row = conn.execute(
             "SELECT e.payload FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
@@ -306,4 +304,109 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
 
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
-    return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+    if result and result.get('claim_lock') == claim_lock and result.get('pid') in pids:
+        return result.get('exit_code')
+    if include_preadopt and claim_lock:
+        return _current_preadopt_exit_code(conn, task_id, worker_pid=worker_pid, claim_lock=claim_lock)
+    return None
+
+
+class PreadoptReceiptUnreadable(Exception):
+    """A board or owner storage failure prevented reading an exact worker verdict."""
+
+
+def _current_preadopt_exit_code(conn, task_id, *, worker_pid=None, claim_lock=None, strict=False):
+    task = conn.execute('SELECT current_run_id,claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if task is None or (claim_lock is not None and task[1] != claim_lock):
+        return None
+    return preadopt_exit_code(conn, task_id, task[0], task[1], worker_pid=worker_pid, strict=strict)
+
+
+def preadopt_reclaim_deferred(conn, task_id):
+    """Keep the attempt's coordinates while its exact receipt is the verdict, including on I/O failure."""
+    try:
+        return _current_preadopt_exit_code(conn, task_id, strict=True) is not None
+    except PreadoptReceiptUnreadable:
+        return True
+
+
+def _preadopt_card_binding(path, task_id, run_id, claim_lock):
+    import hashlib
+    data = json.dumps([str(path), task_id, run_id, claim_lock], separators=(',', ':'))
+    return hashlib.sha256(data.encode('utf-8')).hexdigest()
+
+
+def _preadopt_owner_marker(conn, task_id, run_id):
+    events = conn.execute("SELECT kind,payload FROM task_events WHERE task_id=? AND run_id=? "
+                          "AND kind IN ('owner_admitted','worker_bound','worker_lost','worker_result') LIMIT 2",
+                          (task_id, run_id)).fetchall()
+    if len(events) != 1 or events[0][0] != 'owner_admitted':
+        return None
+    try:
+        marker = json.loads(events[0][1])
+        keys = ('db', 'session_id', 'request_id')
+        if isinstance(marker, dict) and all(type(marker.get(k)) is str and marker[k] for k in keys):
+            return tuple(marker[k] for k in keys)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def preadopt_exit_code(conn, task_id, run_id, claim_lock, *, worker_pid=None, strict=False):
+    """Read a fixed exit from the authoritative terminal result, never a bare admission."""
+    import sqlite3
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
+    from hermes_cli.turn_exit import turn_exit_code
+    try:
+        if type(run_id) is not int or not isinstance(claim_lock, str) or not claim_lock:
+            return None
+        task = conn.execute(
+            "SELECT t.current_run_id,t.claim_lock,t.worker_pid FROM tasks t "
+            "JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id AND r.claim_lock=t.claim_lock "
+            "WHERE t.id=? AND t.status='running' AND r.status='running' AND r.ended_at IS NULL",
+            (task_id,)).fetchone()
+        if (task is None or task[0] != run_id or task[1] != claim_lock
+                or (worker_pid is not None and task[2] != worker_pid)):
+            return None
+        marker = _preadopt_owner_marker(conn, task_id, run_id)
+        if marker is None:
+            return None
+        db, session_id, request_id = marker
+        label, raw = request_id.split(':', 1)
+        carrier = json.loads(raw)
+        if (label != 'kanban' or type(carrier) is not list or len(carrier) != 3
+                or type(carrier[0]) is not str or type(carrier[2]) is not int
+                or carrier[1:] != [task_id, run_id] or not Path(db).is_absolute()):
+            return None
+        board = conn.execute('PRAGMA database_list').fetchall()
+        board_path, = (Path(name).resolve(strict=True) for _, schema, name in board if schema == 'main' and name)
+        binding = _preadopt_card_binding(board_path, task_id, run_id, claim_lock)
+        with open_persistence_reader(Path(db)) as owner:
+            rows = owner.admissions.match(session_id=session_id, request_id=request_id)
+            if len(rows) != 1 or rows[0].status != 'terminal' or rows[0].outcome != 'failed':
+                return None
+            row = rows[0]
+            saved = owner.admissions.settled_result(admission_id=row.admission_id)
+        if saved is None or saved.record != row or not isinstance(saved.result, dict):
+            return None
+        receipt = saved.result.get('kanban_preadopt_v1')
+        value = saved.result.get('result')
+        if (not isinstance(receipt, dict) or set(receipt) != {'binding', 'reason', 'admission_id', 'epoch', 'generation'}
+                or receipt['binding'] != binding or receipt['admission_id'] != row.admission_id
+                or type(receipt['epoch']) is not int or type(receipt['generation']) is not int
+                or (receipt['epoch'], receipt['generation']) != (row.owner_epoch, row.generation)
+                or not isinstance(value, dict) or value.get('failed') is not True
+                or value.get('completed') is not False or value.get('interrupted')):
+            return None
+        verdict = receipt['reason'], value.get('failure_reason')
+        if verdict not in (('managed_route_unsupported', 'managed_route_unsupported'),
+                           ('credential_quota', 'rate_limit'), ('credential_relogin', 'auth_permanent')):
+            return None
+        return turn_exit_code(value, kanban_worker=True)
+    except (OSError, sqlite3.Error, *STORE_FAILURES) as exc:
+        if strict:
+            raise PreadoptReceiptUnreadable() from exc
+        return None
+    except (KeyError, TypeError, ValueError):
+        return None

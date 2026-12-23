@@ -947,7 +947,7 @@ async def execute_managed(authority, ref, row, policy):
         await asyncio.to_thread(worker.send, frame)
         worker.detachable = detach is not None
         worker.writer.start()
-        return await _pump(authority, ref, row, worker, process, scope)
+        return await _pump(authority, ref, row, worker, process, scope, policy)
     except (Exception, asyncio.CancelledError) as exc:  # health: allow BLE001 -- every loss settles unknown (or hands off)
         return await _turn_lost(authority, ref, row, policy, worker, scope, exc)
     finally:
@@ -1010,10 +1010,15 @@ async def resume_managed(authority, ref, row, record):
             await asyncio.to_thread(_closer(worker))
 
 
-async def _pump(authority, ref, row, worker, process, scope):
-    """Consume frames; expose the pending result only after execution.finish returns."""
+async def _pump(authority, ref, row, worker, process, scope, policy=None):
+    """Consume frames; expose the pending result only after execution.finish returns.
+
+    ``policy`` is set only for a worker this owner just reserved. A known refusal before
+    ``ready`` settles that reservation; a resumed worker is already adopted.
+    """
     from gateway.run_turn_progress import publish_worker_tool_event
     accepted = usage = None
+    seen_ready = False
     while True:
         frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
         # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
@@ -1026,7 +1031,15 @@ async def _pump(authority, ref, row, worker, process, scope):
             raise AuthorityRefusal('managed_worker_failed')
         kind = frame.get('type')
         if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+            seen_ready = True
             continue
+        if (policy is not None and not seen_ready and kind == 'preadopt_refused'
+                and set(frame) == {'type', 'reason'}):
+            from gateway.session_preadopt_refusal import capture_refusal
+            from gateway.session_worker_reservation import owner_worker_subject
+            captured = capture_refusal(frame['reason'], scope, policy, owner_worker_subject())
+            authority.pending_results[row['admission_id']] = captured
+            return captured['result']['final_response']
         if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
             authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
             continue

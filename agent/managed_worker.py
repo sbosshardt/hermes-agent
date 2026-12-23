@@ -469,10 +469,51 @@ def _adopt_worker(rpc, scope, channel):
     return adopted
 
 
+def _refusal_from_route(policy, construct):
+    """A known refusal from the resolved route, or None.
+
+    ``api_mode is None`` is v1.0.8's unresolved built-in default. Do not refuse it here;
+    the agent resolves that wire after adoption. An explicit unsupported mode, or a
+    credential wall raised while resolving, is a refusal before ``worker.adopt``.
+    """
+    from agent.managed_route import ManagedRouteRefused, require_worker_mode
+    from gateway.session_worker_construct import worker_route
+    from hermes_cli.turn_exit import credential_failure_flags
+    try:
+        route = worker_route(policy, construct)
+        mode = route.get("api_mode") if isinstance(route, dict) else None
+        if type(mode) is str:
+            require_worker_mode(mode)
+    except Exception as exc:
+        if type(exc) is ManagedRouteRefused:
+            return "managed_route_unsupported"
+        flags = credential_failure_flags(exc)
+        if flags.get("credentials_rate_limited"):
+            return "credential_quota"
+        if flags.get("credentials_terminal"):
+            return "credential_relogin"
+        raise
+    return None
+
+
+def _preadopt_refusal(frame):
+    """Known refusal before this process calls ``worker.adopt``, else None."""
+    from gateway.session_policy import policy_scope, restore_policy
+    from gateway.session_worker_construct import construct_kwargs
+    policy = restore_policy(frame["policy"])
+    construct = {**construct_kwargs(frame), "api_key": frame["api_key"]}
+    with policy_scope(policy, home=frame["home"]):
+        return _refusal_from_route(policy, construct)
+
+
 def execute(frame, channel, controls_in=None):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
     bind_worker_policy(frame)
+    refusal = _preadopt_refusal(frame)
+    if refusal is not None:
+        channel.send("preadopt_refused", reason=refusal)
+        return 1
     from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC
     scope = dict(frame['scope'])
     # This process serves exactly one turn of one profile: bind it as the runtime scope. The

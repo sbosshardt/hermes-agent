@@ -4,7 +4,7 @@ import logging
 
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
-from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, StoreContention
 from storage_errors import is_disk_full_error
 
 logger = logging.getLogger(__name__)
@@ -251,12 +251,17 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
     One locked or full write must not turn a finished answer into an ``unknown`` turn whose result
     lives only in memory. Retrying is exact: a write that committed before reporting failure is
     read back by ``finish_result``, and a failure after the commit (``settled`` set) never retries.
-    A fence refusal (``AuthorityRefusal``) is not transient and is raised at once."""
+    A fence refusal (``AuthorityRefusal``) is not transient and is raised at once. A known
+    pre-adoption refusal retries only board contention: any other storage error must not become
+    an unknown turn that a later sweep can launch again."""
+    preadopt = (captured or {}).get("_settle_preadopt") is not None
     for delay in (*_SETTLE_RETRY_DELAYS_S, None):
         try:
             return await _attempt(authority, live, ref, row, response, outcome, captured, settlement)
         except (OSError, *STORE_FAILURES) as exc:
-            if 'settled' in settlement or (delay is None and not is_disk_full_error(exc)):
+            if ("settled" in settlement
+                    or (preadopt and not isinstance(exc, StoreContention))
+                    or (delay is None and (preadopt or not is_disk_full_error(exc)))):
                 raise
             if delay is None:
                 break

@@ -12,7 +12,7 @@ import heapq
 import json
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from persistence.authority.vocabulary import (
@@ -317,14 +317,31 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
 
 
 def settle_session_input(holder, *, epoch: int, admission_id: str, generation: int, outcome: str,
-                         result: Mapping[str, Any] | None = None, _transfers=None, boundary=None) -> dict:
+                         result: Mapping[str, Any] | None = None, _transfers=None, boundary=None,
+                         unadopted_reservation=None, check_unadopted=None) -> dict:
     """``boundary`` (a ``TurnBoundary``) closes the turn on its current transcript in this same write, before the
-    result and the terminal status are stored; raising rolls the settlement back."""
-    if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
+    result and the terminal status are stored; raising rolls the settlement back.
+
+    ``unadopted_reservation`` is ``(execution_id, physical_session, adoption_digest)`` of a worker that was
+    reserved and must still be ``registered``. ``check_unadopted`` runs after that proof, inside this write.
+    """
+    if (outcome not in ('completed', 'interrupted', 'rejected', 'failed')
+            or (check_unadopted is not None and unadopted_reservation is None)):
         raise AuthorityRefusal('invalid_params')
     def write(conn):
         _epoch(conn, epoch)
         row = _current_claim(conn, epoch, admission_id, generation)
+        if unadopted_reservation is not None:
+            execution, physical, digest = unadopted_reservation
+            lineage = json.loads(row['lineage_json'])
+            if (outcome != 'failed' or execution != 'admission-worker:' + admission_id
+                    or physical not in {row['target_session_id'], *lineage[-1:]}
+                    or conn.execute("SELECT 1 FROM worker_executions WHERE execution_id=? AND session_id=? "
+                        "AND owner_epoch=? AND generation=? AND kind='compute' AND status='registered' "
+                        "AND adoption_digest=?", (execution, physical, epoch, generation, digest)).fetchone() is None):
+                raise AuthorityRefusal('stale_generation')
+            if check_unadopted is not None:
+                check_unadopted()
         members = _execution_rows(conn, row)
         _retire_admission_workers(conn, row, epoch)
         if boundary is not None:
