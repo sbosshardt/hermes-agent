@@ -78,6 +78,11 @@ class _LockedManager:
     def is_unlocked(self):
         return False
 
+    def try_unattended_unlock(self):
+        # The carried unlock path tries this before prompting. Returning false
+        # keeps the test on the prompt the card did not answer.
+        return False
+
     def unlock(self, master):
         raise AssertionError("nothing may be unlocked without a master password")
 
