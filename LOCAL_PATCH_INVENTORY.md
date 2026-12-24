@@ -82,8 +82,15 @@
 - Why: an aligned DKIM temperror is fetched with `BODY.PEEK` and fenced by mailbox UIDVALIDITY. The v1.0.8 sender gate was not re-applied.
 - v1.0.8 overlap: the sender gate is already in v1.0.8.
 - Retirement: when upstream carries this retry beside the sender gate.
-- Validation: `tests/plugins/platforms/email/test_auth_retry.py`.
-- Note: `dkimpy==1.1.8` and `dnspython==2.8.0` pins are NOT in the lock (`uv lock` fails on an unrelated Android wake extra, `sherpa-onnx-core` has no Python 3.14 wheel). Without them, re-verification reports the verifier unavailable. Do not add the pins until the lock can regenerate.
+- Validation: `tests/plugins/platforms/email/test_auth_retry.py` (2 passed).
+- Pins: `dkimpy==1.1.8` and `dnspython==2.8.0` are in the `messaging` extra as of `b7d5b5ec08e`.
+
+### `b7d5b5ec08e` — build: pin the DKIM re-verifier in the messaging extra
+- Files: `pyproject.toml`, `uv.lock`
+- Why: v1.0.8's `messaging` extra dropped `dkimpy==1.1.8` and `dnspython==2.8.0`, so the ported transient-DKIM retry had no verifier and treated every aligned temperror as unverifiable. Pins restored exactly as on the live v1.0.0 line (`[messaging]` only, not `[all]`).
+- v1.0.8 overlap: v1.0.8 has no DKIM verifier dependency; the retry code arrived in `455495ed903`.
+- Retirement: when upstream includes the verifier pins in its messaging extra.
+- Validation: `uv lock --check` passes with the pinned `uv` 0.13.5 (337 packages; 26-line lock diff, only the two package blocks and the project deps). Both packages are installed in the candidate venv and `_verify_temporary_dkim` runs (junk signature reports `DKIM re-verification failed`).
 
 ### `b4c2bd054fd` — feat(vault): keep opt-in unattended Bitwarden behind native origin checks
 - Files: `agent/vault_backends/base.py`, `agent/vault_backends/bitwarden.py`, `agent/vault_backends/unattended.py`, `hermes_cli/config_defaults.py`, `tools/browser_vault_tool.py`, `tests/agent/test_local_vault_unattended_carry.py`
