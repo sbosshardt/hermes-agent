@@ -247,6 +247,50 @@ def test_export_row_is_the_stored_row(backend, scope_a):
     assert only.session.last_active == pytest.approx(_BASE)
 
 
+def test_recall_telemetry_portability(backend, scope_a, scope_b):
+    from persistence.conversation.sessions import SESSION_ROW_COLUMNS
+
+    first, second = backend.open(scope_a), backend.open(scope_b)
+    legacy = dict(auto_recall_attempt_count=0, auto_recall_success_count=0,
+                  auto_recall_failure_count=0, auto_recall_total_latency_ms=0,
+                  auto_recall_min_latency_ms=None, auto_recall_max_latency_ms=None)
+    measured = dict(auto_recall_attempt_count=3, auto_recall_success_count=2,
+                    auto_recall_failure_count=1, auto_recall_total_latency_ms=23,
+                    auto_recall_min_latency_ms=0, auto_recall_max_latency_ms=17)
+    root, tip = SessionId("s-recall-root"), SessionId("s-recall-tip")
+    payload = [_payload(root, ended_at=_BASE + _HOUR, end_reason=END_REASON_COMPRESSION),
+               _payload(tip, parent=root, **measured)]
+    assert first.maintenance.import_sessions(payload).imported == 2
+    expected = {root: legacy, tip: measured}
+    for store in (first, second):
+        bank = store.maintenance
+        exported = {e.session.id: e for e in bank.export_all()}
+        chain = bank.export_session_lineage(tip)
+        assert chain.lineage_session_ids == (root, tip)
+        for segment in chain.segments:
+            sid = segment.session.id
+            row = bank.export_session(sid).session.as_dict()
+            assert tuple(k for k in row if not k.startswith("_")) == SESSION_ROW_COLUMNS
+            for key, value in expected[sid].items():
+                assert row[key] == value
+                assert getattr(store.sessions.get(sid), key) == value
+                assert segment.session.as_dict()[key] == value
+                assert exported[sid].session.as_dict()[key] == value
+        if store is first:
+            restored = [dict(item.session.as_dict(), messages=[m.as_wire_row() for m in item.messages])
+                        for item in exported.values()]
+            assert second.maintenance.import_sessions(restored).imported == 2
+
+
+@pytest.mark.parametrize("value", [-1, 1 << 63, True, "bad", 1.5])
+@pytest.mark.parametrize("field", ["auto_recall_attempt_count", "auto_recall_max_latency_ms"])
+def test_recall_telemetry_rejects_invalid_import_atomically(backend, scope_a, value, field):
+    store = backend.open(scope_a)
+    result = store.maintenance.import_sessions([_payload("s-valid"), _payload("s-invalid", **{field: value})])
+    assert not result.ok and result.imported == 0 and field in str(result.errors)
+    assert store.maintenance.export_all() == ()
+
+
 def test_export_lineage_merges_segments_root_to_tip(backend, scope_a):
     store_a = backend.open(scope_a)
     root, tip = SessionId("s-lin-root"), SessionId("s-lin-tip")

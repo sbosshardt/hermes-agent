@@ -44,7 +44,7 @@ from persistence.housekeeping.maintenance import (
     TreeServeFacts,
     session_fingerprints,
 )
-from session_rules.imports import IMPORT_MESSAGE_JSON_FIELDS, validate_import_payload
+from session_rules.imports import IMPORT_MESSAGE_JSON_FIELDS, IMPORT_RECALL_FIELDS, validate_import_payload
 from session_rules.session_ids import new_session_id
 
 from .._authority import authority_state
@@ -549,6 +549,7 @@ class InMemoryMaintenance:
             started_at=datetime.fromtimestamp(time.time() if started is None else started, UTC),
             ended_at=None if ended is None else datetime.fromtimestamp(ended, UTC), parent_session_id=None, project_id=project_id,
             **{column: raw.get(column) for column in _IMPORT_PASSTHROUGH}, **flags,
+            **{column: raw[column] for column in IMPORT_RECALL_FIELDS},
         )
         tables["sessions"][session_id] = row
         namespace = tables["messages"]
