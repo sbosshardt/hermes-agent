@@ -87,6 +87,12 @@ SESSION_RECORD_DEFAULTS: dict[str, Any] = {
     "tool_names": None,
     "prompt_cache_clock": None,
     "project_id": None,
+    "auto_recall_attempt_count": 0,
+    "auto_recall_success_count": 0,
+    "auto_recall_failure_count": 0,
+    "auto_recall_total_latency_ms": 0,
+    "auto_recall_min_latency_ms": None,
+    "auto_recall_max_latency_ms": None,
     "fork_after_row_id": None,
 }
 
