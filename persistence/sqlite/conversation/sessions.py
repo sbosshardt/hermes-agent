@@ -570,7 +570,8 @@ class SQLiteSessionRepository:
         if holder is None or delta is None:
             return
         with refusals(holder, session_id):
-            holder._execute_optional_write(lambda conn: write_recall_delta(conn, session_id, delta))
+            holder._execute_optional_write(lambda conn: write_recall_delta(conn, session_id, delta),
+                                           pin_attachment=self._store.pin_attached_holder())
 
     def patch_model_config_at_tip(self, session_id: SessionId, patch: Mapping[str, Any]) -> SessionId:
         holder = self._store.holder()

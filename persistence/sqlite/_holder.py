@@ -36,6 +36,7 @@ from persistence.sqlite._state.common import (
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
     STORAGE_CORRUPT, mark_storage_corrupt, note_storage_error, storage_corrupt_reason, storage_state,
+    try_storage_state,
 )
 from persistence.sqlite._state.errors import (
     _DELETED_WAL_GENERATION_MSG, _DISK_IO_ERROR_MARKER, _STATE_DB_CORRUPT_MSG, _STATE_DB_GENERATION_KEY,
@@ -1131,7 +1132,8 @@ class StoreHolder:
             return rowcount
         return self._execute_write(_do, patience_s=patience_s)
 
-    def _execute_optional_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+    def _execute_optional_write(self, fn: Callable[[sqlite3.Connection], T], *,
+                                pin_attachment: AbstractContextManager[Optional["StoreHolder"]]) -> Optional[T]:
         """One best-effort telemetry transaction on an already open writer.
 
         Bound local and SQLite lock waits separately. No reopen, generation
@@ -1140,28 +1142,37 @@ class StoreHolder:
         check_storage_io("write")
         deadline = time.monotonic() + 0.05
         with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+            # Health and generation probes precede the backend attachment pin, which only spans SQL.
             if self.read_only or self._conn is None:
                 raise sqlite3.ProgrammingError("optional telemetry needs an open writable store")
-            if self._db_corrupt or storage_state(self.db_path) == STORAGE_CORRUPT:
+            if self._db_corrupt:
                 raise self._corrupt_error()
-            if self._db_replaced or self._db_file_was_replaced():
+            health = try_storage_state(self.db_path)
+            if health is None:
+                raise StoreContention("optional telemetry could not verify database health")
+            if health == STORAGE_CORRUPT:
+                raise self._corrupt_error()
+            if self._db_replaced or self._db_file_was_replaced(probe_blocking=False):
                 raise StateDbReplacedError(_STATE_DB_REPLACED_MSG)
             if self._db_wal_generation_lost or self._wal_generation_was_lost():
                 raise DeletedWalGenerationError(_DELETED_WAL_GENERATION_MSG)
-            conn = self._conn
-            busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            try:
-                conn.execute("PRAGMA busy_timeout=100")
-                conn.execute("BEGIN IMMEDIATE")
+            with pin_attachment as attached:
+                if attached is not self:
+                    return None
+                conn = self._conn
+                busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
                 try:
-                    result = fn(conn)
-                    conn.commit()
-                except BaseException:
-                    conn.rollback()
-                    raise
-                return result
-            finally:
-                conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
+                    conn.execute("PRAGMA busy_timeout=100")
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        result = fn(conn)
+                        conn.commit()
+                    except BaseException:
+                        conn.rollback()
+                        raise
+                    return result
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
 
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
@@ -1256,14 +1267,19 @@ class StoreHolder:
             if pragma_row and pragma_row[0]:
                 self._db_file_application_id = int(pragma_row[0])
 
-    def _db_file_was_replaced(self) -> bool:
+    def _db_file_was_replaced(self, *, probe_blocking: bool = True) -> bool:
         """True when the path no longer names the file this instance opened."""
         recorded = self._db_file_identity
         if recorded is not None and _stat_db_file_identity(self.db_path) != recorded:
             return True
         recorded_app = int(self._db_file_application_id or 0)
-        if not recorded_app:
+        if probe_blocking and not recorded_app:
             return False
+        if not probe_blocking:
+            disk_app = _read_sqlite_application_id(self.db_path, blocking=False)
+            if recorded is None or not recorded_app or not disk_app:
+                raise StoreContention("optional telemetry could not verify the database header generation")
+            return disk_app != recorded_app
         # Header 0 = WAL not yet checkpointed, not a replace; a real replacement is nonzero.
         disk_app = _read_sqlite_application_id(self.db_path)
         return bool(disk_app and disk_app != recorded_app)

@@ -1239,8 +1239,14 @@ def _memory_turn_start_and_prefetch(
         if getattr(agent, "_session_db_created", False) and not getattr(agent, "_persist_disabled", False):
             try:
                 from agent.agent_init_session import agent_interface
-                store = agent_interface(agent)
-                target = store.sessions if store is not None else getattr(agent, "_session_db", None)
+                from agent.runtime_session_store import RuntimeSessionStore
+
+                target = getattr(agent, "_session_db", None)
+                # A worker's assignment and receipt are authoritative even beside a writable handle.
+                if not isinstance(target, RuntimeSessionStore):
+                    store = agent_interface(agent)
+                    if store is not None:
+                        target = store.sessions
                 updater = getattr(target, "update_auto_recall_metrics", None)
                 if callable(updater):
                     updater(agent.session_id, attempts=1, failures=int(bool(failure_reason)), latency_ms=latency_ms)

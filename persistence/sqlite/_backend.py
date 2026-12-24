@@ -360,17 +360,29 @@ class SQLiteStore:
 
     def attached_holder(self) -> Optional[StoreHolder]:
         """Observe this handle's existing holder without opening or replacing it."""
+        with self.pin_attached_holder() as held:
+            return held
+
+    @contextmanager
+    def pin_attached_holder(self) -> Generator[Optional[StoreHolder], None, None]:
+        """Try to pin the existing attachment against backend close/reopen, without opening a store.
+
+        An optional writer enters this only after taking the holder mutex. Neither backend
+        close nor reopen holds the backend lock when releasing a holder.
+        """
         backend = self._backend
         if not backend._lock.acquire(blocking=False):
-            return None
+            yield None
+            return
         try:
             if backend._closed:
                 raise RuntimeError("SQLite backend used after close")
             held = self._held
             if held is not None and (held is backend._holders.get(self.scope.hermes_home_key)
                                      or held in backend._retired):
-                return held
-            return None
+                yield held
+            else:
+                yield None
         finally:
             backend._lock.release()
 

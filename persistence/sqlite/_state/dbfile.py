@@ -145,10 +145,11 @@ def _chmod_pinned_inode(path: Path, mode: int) -> None:
         os.chmod(path, mode, follow_symlinks=False)
 
 
-def _pread_db_range(db_path: Path, offset: int, length: int) -> Optional[bytes]:
+def _pread_db_range(db_path: Path, offset: int, length: int, *, blocking: bool = True) -> Optional[bytes]:
     """Lock-safe raw read of a possibly-live SQLite database: POSIX preads from a cached,
     never-closed fd (rebound when the path names a new inode); Windows reads plainly, since
-    advisory-lock cancellation is a POSIX-only hazard."""
+    advisory-lock cancellation is a POSIX-only hazard. A nonblocking probe returns None if the
+    descriptor cache lock is busy, just as for an unreadable header."""
     from persistence.sqlite._state.repair import _IS_WINDOWS
     if _IS_WINDOWS:
         with contextlib.suppress(OSError), db_path.open("rb") as handle:
@@ -160,7 +161,9 @@ def _pread_db_range(db_path: Path, offset: int, length: int) -> Optional[bytes]:
         st = os.stat(db_path)
     except OSError:
         return None
-    with _HEADER_PROBE_LOCK:
+    if not _HEADER_PROBE_LOCK.acquire(blocking=blocking):
+        return None
+    try:
         cached = _HEADER_PROBE_FDS.get(key)
         if cached is not None and (cached[1], cached[2]) != (st.st_dev, st.st_ino):
             # Path re-pointed at a new file. Retire (never close) the old fd.
@@ -179,6 +182,8 @@ def _pread_db_range(db_path: Path, offset: int, length: int) -> Optional[bytes]:
             cached = _HEADER_PROBE_FDS[key] = (fd, fst.st_dev, fst.st_ino)
         with contextlib.suppress(OSError):
             return os.pread(cached[0], length, offset)
+    finally:
+        _HEADER_PROBE_LOCK.release()
     return None
 
 
@@ -237,16 +242,16 @@ def close_header_probe_if_unchanged(key: str, expected: tuple[int, int, int]) ->
     return True
 
 
-def _pread_db_header(db_path: Path, length: int) -> Optional[bytes]:
+def _pread_db_header(db_path: Path, length: int, *, blocking: bool = True) -> Optional[bytes]:
     """Lock-safe raw header read of a possibly-live SQLite database (see :func:`_pread_db_range`)."""
-    return _pread_db_range(db_path, 0, length)
+    return _pread_db_range(db_path, 0, length, blocking=blocking)
 
 
-def _read_sqlite_application_id(db_path: Path) -> Optional[int]:
+def _read_sqlite_application_id(db_path: Path, *, blocking: bool = True) -> Optional[int]:
     """application_id from the SQLite header, via the lock-safe :func:`_pread_db_header`."""
     from persistence.sqlite._state.errors import _STATE_DB_APPLICATION_ID_OFFSET
     end = _STATE_DB_APPLICATION_ID_OFFSET + 4
-    header = _pread_db_header(db_path, end)
+    header = _pread_db_header(db_path, end, blocking=blocking)
     if header is None or len(header) < end or header[:16] != b"SQLite format 3\x00":
         return None
     return int(struct.unpack(">I", header[_STATE_DB_APPLICATION_ID_OFFSET:end])[0])

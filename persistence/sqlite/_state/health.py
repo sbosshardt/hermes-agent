@@ -86,6 +86,17 @@ def storage_state(db_path) -> str:
         return STORAGE_CORRUPT if _key(db_path) in _corrupt else STORAGE_OK
 
 
+def try_storage_state(db_path) -> Optional[str]:
+    """Read the health latch for optional work, or report unknown if busy."""
+    key = _key(db_path)
+    if not _lock.acquire(blocking=False):
+        return None
+    try:
+        return STORAGE_CORRUPT if key in _corrupt else STORAGE_OK
+    finally:
+        _lock.release()
+
+
 def storage_corrupt_reason(db_path) -> Optional[str]:
     """The first error text latched for *db_path* (logs/diagnostics only), or None."""
     with _lock:
