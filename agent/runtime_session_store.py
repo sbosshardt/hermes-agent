@@ -335,6 +335,58 @@ def _advertises_dispatch_receipts(adopted):
     return isinstance(adopted, dict) and adopted.get('dispatch_receipts') is True
 
 
+# Closed worker.persist vocabulary. Unknown *retained* verbs must be reviewed
+# before they can run under a replacement claim; never inspect message text.
+# v1.0.8 adds two owner-supported receipts, tool.dispatch and
+# receipt.annotations, already fenced by the owner's exact-retry handling.
+_REPLAYABLE = frozenset("""
+    transcript.append execution.finish usage.main usage.auxiliary turn.acquire turn.renew turn.cleanup
+    session.prompt session.sidecars session.tools session.tail_role session.row_role session.create
+    session.title session.title_source session.next_title session.activity session.activity_clear
+    session.billing_route session.api_content session.message_api_content session.auto_recall_metrics
+    session.user_content session.end session.lifecycle child.reserve
+    delegation.dispatch delegation.child delegation.complete delegation.read delegation.claim
+    delegation.ack delegation.drop delegation.defer delegation.release delegation.unscheduled
+    compression.append compression.reopen compression.cleanup compression.watermark compression.archive
+    compression.publish compression.context compression.lineage compression.boundary compression.history
+    compression.lock.acquire compression.lock.renew compression.lock.holder compression.cooldown.record
+    compression.cooldown.restore compression.cooldown.clear compression.fallback compression.ineffective
+    compression.recovery tool.dispatch receipt.annotations
+""".split())
+
+
+def _check_journal(journal):
+    # Load, adopt and _apply permit only a single unacknowledged receipt. Check
+    # it BEFORE reconciliation can rewrite the epoch or retry can consume it.
+    if (not isinstance(journal, dict) or set(journal) != {'scope', 'next_sequence', 'pending'}
+            or not isinstance(journal['scope'], dict) or type(journal['next_sequence']) is not int
+            or journal['next_sequence'] < 1 or not isinstance(journal['pending'], list)
+            or len(journal['pending']) > 1):
+        raise WorkerPersistenceError('unsafe_pending')
+    for entry in journal['pending']:
+        if (not isinstance(entry, dict) or set(entry) != {'sequence', 'operation', 'payload'}
+                or type(entry['sequence']) is not int or not 0 < entry['sequence'] == journal['next_sequence'] - 1
+                or not isinstance(entry['operation'], str) or entry['operation'] not in _REPLAYABLE
+                or not isinstance(entry['payload'], dict)):
+            raise WorkerPersistenceError('unsafe_pending')
+        operation, payload = entry['operation'], entry['payload']
+        from persistence.workers.vocabulary import SIDECAR_KEYS, WORKER_CONSTRUCTOR_CONFIG_KEYS
+        if operation == 'session.sidecars':
+            # v1.0.8's SIDECAR_KEYS carries codex_thread_id for the app-server turn,
+            # which no managed worker may run, so a retained thread binding is foreign.
+            if (set(payload) != {'patch'} or not isinstance(payload['patch'], dict)
+                    or set(payload['patch']) - SIDECAR_KEYS
+                    or 'codex_thread_id' in payload['patch']):
+                raise WorkerPersistenceError('unsafe_pending')
+        elif operation in ('session.create', 'compression.publish', 'compression.archive'):
+            key = 'model_config_patch' if operation == 'compression.archive' else 'model_config'
+            config = payload.get(key)
+            if config is not None and (not isinstance(config, dict) or 'codex_thread_id' in config
+                    or operation == 'compression.archive' and set(config) - SIDECAR_KEYS
+                    or operation == 'session.create' and set(config) - WORKER_CONSTRUCTOR_CONFIG_KEYS):
+                raise WorkerPersistenceError('unsafe_pending')
+
+
 class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycleMixin):
     """Synchronous durable results with a private byte-bounded retry journal.
 
@@ -381,6 +433,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 if self.path.stat().st_size > max_bytes:
                     raise WorkerPersistenceError('outbox_full')
                 self.journal = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                _check_journal(self.journal)
                 reconciled = self.journal['scope'] != self.scope
                 if reconciled:
                     self._reconcile_adopted(adopted)
@@ -490,6 +543,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             candidate = json.loads(json.dumps(self.journal))
             candidate['pending'].append(json.loads(json.dumps(entry, allow_nan=False)))
             candidate['next_sequence'] += 1
+            _check_journal(candidate)
             try:
                 if owner_full:
                     if operation == 'delegation.dispatch':
@@ -535,6 +589,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         with self.lock:
             results = []
             try:
+                _check_journal(self.journal)
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
                     if self._unsupported_dispatch(entry['operation'], entry['payload']):
@@ -664,6 +719,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         """Install only a separately verified worker.adopt result (its epoch and what the owner supports);
         never self-adopt."""
         with self.lock:
+            _check_journal(self.journal)
             candidate = dict(self.journal, scope=dict(self.scope, epoch=adopted['owner_epoch']))
             self._save(candidate)
             self.scope = candidate['scope']
