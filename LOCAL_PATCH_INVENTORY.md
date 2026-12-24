@@ -5,6 +5,13 @@
 - Candidate checkout: `/home/hermes/.hermes/runtime/v108-candidate-20261223/src`
 - Last refreshed: 2026-12-23 20:05 PST
 
+## Measured rehearsal (Task 6, 2026-12-23 19:53–19:56 PST)
+
+- Live `~/.hermes/state.db` copied with Python's `sqlite3` backup API: 64.1 s, 5,456,953,344 bytes.
+- Candidate open of the copy: 1.13 s. Schema stayed 35; 73 `sessions` columns identical to live; 2,036 sessions, 212,557 messages.
+- Old runtime (`0318d7e8`) opened the same copy: 0.63 s; old runtime wrote a rehearsal session in 0.01 s and the candidate read it back.
+- Live file was never opened by the candidate. The rehearsal copy was removed after measuring.
+
 ## Active carries above v1.0.8
 
 ### `f63f08b5d1b` — fix: refuse an unsupported managed-worker wire before provider recovery
