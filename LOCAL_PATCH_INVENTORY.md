@@ -153,7 +153,7 @@
 - Why: recovered history is lower-trust user input on a fresh thread only, after a verifiable `turn/start` id. The sidecar is stored only when the acknowledged input matches the exact submitted text; a managed worker still cannot use the app-server transport.
 - v1.0.8 overlap: none (v1.0.8 rode history in `developerInstructions`).
 - Retirement: when upstream delivers recovered history as lower-trust input behind the ACK.
-- Validation: local Codex suite (100 passed after the fixture retarget; the managed-worker test targets the owner store because v1.0.8 refuses app-server in a worker).
+- Validation: the local Codex suite plus a consolidated 398-test focused run (32 files) over the ported areas (test run 2026-12-23 20:04–20:10 PST, 398 passed, `nice -n 10`). The managed-worker native test targets the owner store because v1.0.8 refuses the app-server transport in a worker.
 
 ### `41a5a10c19e` — fix(sqlite): recognize v0.23 fork layouts during page salvage
 - Files: `persistence/sqlite/admin/_lost_and_found.py`, `_recovery.py`, `_schema_history.py`, `tests/persistence_sqlite/admin/test_fork_page_salvage.py`, `test_session_id_recognition_recovery.py`
@@ -174,14 +174,14 @@
 - Why: a pending receipt's verb, shape and sidecar keys are checked on load, adopt and append before reconciliation or replay. `tool.dispatch` and `receipt.annotations` are reviewed additions for this tree; a retained `codex_thread_id` sidecar is refused because no managed worker may run the app-server turn.
 - v1.0.8 overlap: none.
 - Retirement: when upstream validates the journal before replay.
-- Validation: `tests/agent/test_worker_journal_fence.py` (4 passed) plus worker store/outbox/receipt tests (26 passed).
+- Validation: `tests/agent/test_worker_journal_fence.py` (4 passed); included in the consolidated 398-pass run.
 
 ### `bb05b1b205f` — fix(gateway): refuse a retained worker outbox before the spawn
 - Files: `gateway/session_managed_worker.py`, `tests/gateway/test_managed_outbox_admission.py`
 - Why: a fresh admission mints a new claim, so an existing outbox directory is not its work. Refuse without spawning. `FRESH_ADMISSION` is not carried as a store sentinel: this flow adopts before the store exists, behind the same owner fence.
 - v1.0.8 overlap: none.
 - Retirement: when upstream refuses a retained outbox pre-spawn.
-- Validation: `tests/gateway/test_managed_outbox_admission.py` (2 passed) plus `test_owner_preadopt_settlement.py`, `test_session_authority_preadopt_stop.py`, `test_managed_unstarted_cancel.py`, `test_managed_spawn_cancellation.py` (15 passed).
+- Validation: `tests/gateway/test_managed_outbox_admission.py` (2 passed); included in the consolidated 398-pass run with `test_owner_preadopt_settlement.py`, `test_session_authority_preadopt_stop.py`, `test_managed_unstarted_cancel.py`, `test_managed_spawn_cancellation.py` (15 passed separately).
 
 ## Not replayed
 
