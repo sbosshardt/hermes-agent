@@ -403,22 +403,25 @@ class MessageWritesMixin(MessageBase):
         self._bump_transcript_revision(scope, session_id)
         return True
 
-    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
+    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         newest = next((row for row in reversed(transcript.active()) if row.message.role == "user"), None) if transcript else None
-        return newest is not None and self._stamp_api_content(scope, session_id, newest, content, api_content)
+        return newest is not None and self._stamp_api_content(scope, session_id, newest, content, api_content, display_metadata)
 
-    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: str) -> bool:
+    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         scope = self._backend.scope
         row = self._active_row(scope, session_id, message_id, "user")
-        return row is not None and self._stamp_api_content(scope, session_id, row, content, api_content)
+        return row is not None and self._stamp_api_content(scope, session_id, row, content, api_content, display_metadata)
 
-    def _stamp_api_content(self, scope: ProfileScope, session_id: SessionId, row: _StoredRow, content: JsonValue, api_content: str) -> bool:
+    def _stamp_api_content(self, scope: ProfileScope, session_id: SessionId, row: _StoredRow, content: JsonValue, api_content: Optional[str], display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         """Stamp the sidecar when the row still holds ``content`` as the store compares it (both sides encoded)."""
         if row.message.content != _payload(NewMessage(role="user", content=content)).content:
             return False
-        row.message = replace(row.message, api_content=api_content)
+        metadata = row.message.display_metadata
+        if display_metadata is not None:
+            metadata = _merge_patch(metadata or {}, display_metadata) or None
+        row.message = replace(row.message, api_content=api_content, display_metadata=metadata)
         self._bump_transcript_revision(scope, session_id)
         return True
 

@@ -1268,12 +1268,12 @@ class MessageRepository(Protocol):
         """Merge one row's committed presentation into the row itself: ``display_kind`` when given, and ``display_metadata`` as a merge patch (its keys win, keys another writer added such as reactions stay). Addressed by id, so a second row with the same content is never touched; False when the row is not an active row of the session or both arguments are empty."""
         ...
 
-    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
+    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         """Stamp ``api_content`` on the newest active ``user`` row when its content equals ``content``; False otherwise. Only safe when the caller knows that row is the message it sent; ``set_message_api_content`` addresses a row by id."""
         ...
 
-    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: str) -> bool:
-        """Stamp ``api_content`` on one active ``user`` row of the session whose content equals ``content``; False otherwise."""
+    def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue, api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
+        """Stamp ``api_content`` on one matching active user row; optionally merge-patch display metadata in the same write."""
         ...
 
     def record_compression_cooldown(self, session_id: SessionId, until: float, error: Optional[str] = None) -> None:

@@ -2,12 +2,14 @@
 
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, Mapping
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import _encode_content
+from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META
+from persistence.sqlite.conversation._store.messages import _encode_content, _encode_display_metadata
 
 
-def set_latest_user_api_content(holder: StoreHolder, session_id: str, content: Any, api_content: str) -> int:
+def set_latest_user_api_content(holder: StoreHolder, session_id: str, content: Any, api_content: str | None,
+                                *, display_metadata: Mapping[str, Any] | None = None) -> int:
     """Backfill the ``api_content`` sidecar onto the newest ACTIVE user row (0/1 rows). Preflight compaction
     inserts that row BEFORE the sidecar exists and the later persist identity-skips compacted dicts;
     without this a reload reopens the prompt-cache divergence. ``content`` match guards a racing rewrite.
@@ -25,15 +27,17 @@ def set_latest_user_api_content(holder: StoreHolder, session_id: str, content: A
     instead — it addresses the exact row and cannot land on a neighbour.
     """
     from persistence.sqlite.conversation._store.messages_sql import _scrub_surrogates
+    assignments, metadata_params = _sidecar_assignments(display_metadata)
     return holder._write_rowcount(
-        "UPDATE messages SET api_content = ? WHERE id = (SELECT id FROM messages "
+        f"UPDATE messages SET {assignments} WHERE id = (SELECT id FROM messages "
         "WHERE session_id = ? AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1"
         ") AND content IS ?",
-        (_scrub_surrogates(api_content), session_id, _encode_content(content)))
+        (_scrub_surrogates(api_content), *metadata_params, session_id, _encode_content(content)))
 
 
 def set_message_api_content(
-    holder: StoreHolder, session_id: str, row_id: int, content: Any, api_content: str
+    holder: StoreHolder, session_id: str, row_id: int, content: Any, api_content: str | None,
+    *, display_metadata: Mapping[str, Any] | None = None,
 ) -> int:
     """Backfill the ``api_content`` sidecar onto ONE known durable row.
 
@@ -55,7 +59,14 @@ def set_message_api_content(
     from persistence.sqlite.conversation._store.messages_sql import _scrub_surrogates
     if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
         return 0
+    assignments, metadata_params = _sidecar_assignments(display_metadata)
     return holder._write_rowcount(
-        "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? "
+        f"UPDATE messages SET {assignments} WHERE id = ? AND session_id = ? "
         "AND role = 'user' AND active = 1 AND content IS ?",
-        (_scrub_surrogates(api_content), row_id, session_id, _encode_content(content)))
+        (_scrub_surrogates(api_content), *metadata_params, row_id, session_id, _encode_content(content)))
+
+
+def _sidecar_assignments(display_metadata: Mapping[str, Any] | None) -> tuple[str, tuple]:
+    if display_metadata is None:
+        return "api_content = ?", ()
+    return f"api_content = ?, display_metadata = {_MERGE_DISPLAY_META}", (_encode_display_metadata(dict(display_metadata)),)

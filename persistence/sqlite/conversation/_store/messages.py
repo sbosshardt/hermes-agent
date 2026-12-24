@@ -1593,6 +1593,15 @@ def _restore_optional_columns(row, msg, include_summary_markers):
         if value := row[col]:
             msg[col] = value
     if (metadata := row["display_metadata"]) and (decoded := _decode_display_metadata(metadata)) is not None:
+        if row["role"] == "user" and "_codex_history_sidecar" in decoded:
+            from agent.codex_runtime_history_seed import SIDECAR_PROVENANCE_KEY, sidecar_provenance
+            marker = decoded.pop(SIDECAR_PROVENANCE_KEY)
+            raw_content = _decode_content(row["content"])
+            content = msg.get("content")
+            wire = row["api_content"]
+            if (isinstance(marker, str) and isinstance(raw_content, str) and isinstance(content, str)
+                    and isinstance(wire, str) and marker == sidecar_provenance(raw_content, wire)):
+                decoded[SIDECAR_PROVENANCE_KEY] = sidecar_provenance(content, wire)
         msg["display_metadata"] = decoded
         lift_data_use(msg)
     if include_summary_markers and row["_compressed_summary"]:

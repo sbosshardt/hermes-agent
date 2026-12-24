@@ -157,21 +157,20 @@ def worker_billing_route(holder, conn, session_id, payload):
 
 def worker_api_content(holder, conn, session_id, payload):
     metadata = _optional_display_metadata(payload, {'content', 'api_content'})
-    if not isinstance(payload['api_content'], str):
-        raise AuthorityRefusal('invalid_params')
+    _stored_api_content(payload['api_content'])
     from ..conversation._store.messages import _encode_content, _encode_display_metadata
     from ..conversation._store.messages_sql import _scrub_surrogates
     if metadata is None:
         value = conn.execute(
             "UPDATE messages SET api_content=? WHERE id=(SELECT id FROM messages WHERE session_id=? "
             "AND role='user' AND active=1 ORDER BY id DESC LIMIT 1) AND content IS ?",
-            (_scrub_surrogates(payload['api_content']), session_id, _encode_content(payload['content']))).rowcount
+            (_stored_api_content(payload['api_content']), session_id, _encode_content(payload['content']))).rowcount
         return {'value': value}
     value = conn.execute(
         "UPDATE messages SET api_content=?, display_metadata=" + _MERGE_DISPLAY_META +
         " WHERE id=(SELECT id FROM messages WHERE session_id=? "
         "AND role='user' AND active=1 ORDER BY id DESC LIMIT 1) AND content IS ?",
-        (_scrub_surrogates(payload['api_content']), _encode_display_metadata(metadata),
+        (_stored_api_content(payload['api_content']), _encode_display_metadata(metadata),
          session_id, _encode_content(payload['content']))).rowcount
     return {'value': value}
 
@@ -186,20 +185,28 @@ def _row_id(payload):
 def worker_message_api_content(holder, conn, session_id, payload):
     """Row-addressed sidecar backfill, same guards as the store's ``set_message_api_content``."""
     metadata = _optional_display_metadata(payload, {'row_id', 'content', 'api_content'})
-    if not isinstance(payload['api_content'], str):
-        raise AuthorityRefusal('invalid_params')
+    _stored_api_content(payload['api_content'])
     from ..conversation._store.messages import _encode_content, _encode_display_metadata
     from ..conversation._store.messages_sql import _scrub_surrogates
     if metadata is None:
         return {'value': conn.execute(
             "UPDATE messages SET api_content=? WHERE id=? AND session_id=? AND role='user' AND active=1 AND content IS ?",
-            (_scrub_surrogates(payload['api_content']), _row_id(payload), session_id,
+            (_stored_api_content(payload['api_content']), _row_id(payload), session_id,
              _encode_content(payload['content']))).rowcount}
     return {'value': conn.execute(
         "UPDATE messages SET api_content=?, display_metadata=" + _MERGE_DISPLAY_META +
         " WHERE id=? AND session_id=? AND role='user' AND active=1 AND content IS ?",
-        (_scrub_surrogates(payload['api_content']), _encode_display_metadata(metadata),
+        (_stored_api_content(payload['api_content']), _encode_display_metadata(metadata),
          _row_id(payload), session_id, _encode_content(payload['content']))).rowcount}
+
+
+def _stored_api_content(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AuthorityRefusal('invalid_params')
+    from ..conversation._store.messages_sql import _scrub_surrogates
+    return _scrub_surrogates(value)
 
 
 def _optional_display_metadata(payload, required):

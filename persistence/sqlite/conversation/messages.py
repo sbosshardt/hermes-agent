@@ -526,16 +526,17 @@ class SQLiteMessageRepository:
                 holder, session_id, message_id, display_kind=display_kind,
                 display_metadata=None if display_metadata is None else dict(display_metadata)))
 
-    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue, api_content: str) -> bool:
+    def set_latest_user_api_content(self, session_id: SessionId, content: JsonValue,
+                                    api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return bool(set_latest_user_api_content(holder, session_id, content, api_content))
+            return bool(set_latest_user_api_content(holder, session_id, content, api_content, display_metadata=display_metadata))
 
     def set_message_api_content(self, session_id: SessionId, message_id: MessageId, content: JsonValue,
-                                api_content: str) -> bool:
+                                api_content: Optional[str], *, display_metadata: Optional[Mapping[str, JsonValue]] = None) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return bool(set_message_api_content(holder, session_id, message_id, content, api_content))
+            return bool(set_message_api_content(holder, session_id, message_id, content, api_content, display_metadata=display_metadata))
 
     def record_compression_cooldown(self, session_id: SessionId, until: float, error: Optional[str] = None) -> None:
         holder = self._store.holder()
