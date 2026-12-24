@@ -1236,10 +1236,14 @@ def _memory_turn_start_and_prefetch(
             "latency_ms": latency_ms, "context_chars": len(ext_prefetch_cache),
             "failure_reason": failure_reason,
         }
-        updater = getattr(getattr(agent, "_session_db", None), "update_auto_recall_metrics", None)
-        if getattr(agent, "_session_db_created", False) and updater is not None:
+        if getattr(agent, "_session_db_created", False) and not getattr(agent, "_persist_disabled", False):
             try:
-                updater(agent.session_id, attempts=1, failures=bool(failure_reason), latency_ms=latency_ms)
+                from agent.agent_init_session import agent_interface
+                store = agent_interface(agent)
+                target = store.sessions if store is not None else getattr(agent, "_session_db", None)
+                updater = getattr(target, "update_auto_recall_metrics", None)
+                if callable(updater):
+                    updater(agent.session_id, attempts=1, failures=int(bool(failure_reason)), latency_ms=latency_ms)
             except Exception:
                 logger.warning("Auto-recall metrics persistence failed")
     # Deterministic recall indicator via _emit_status so the model can't silently

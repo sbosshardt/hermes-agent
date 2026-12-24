@@ -1131,6 +1131,38 @@ class StoreHolder:
             return rowcount
         return self._execute_write(_do, patience_s=patience_s)
 
+    def _execute_optional_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """One best-effort telemetry transaction on an already open writer.
+
+        Bound local and SQLite lock waits separately. No reopen, generation
+        capture, retry, checkpoint, FTS recovery or write-count advancement.
+        """
+        check_storage_io("write")
+        deadline = time.monotonic() + 0.05
+        with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+            if self.read_only or self._conn is None:
+                raise sqlite3.ProgrammingError("optional telemetry needs an open writable store")
+            if self._db_corrupt or storage_state(self.db_path) == STORAGE_CORRUPT:
+                raise self._corrupt_error()
+            if self._db_replaced or self._db_file_was_replaced():
+                raise StateDbReplacedError(_STATE_DB_REPLACED_MSG)
+            if self._db_wal_generation_lost or self._wal_generation_was_lost():
+                raise DeletedWalGenerationError(_DELETED_WAL_GENERATION_MSG)
+            conn = self._conn
+            busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            try:
+                conn.execute("PRAGMA busy_timeout=100")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    result = fn(conn)
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                return result
+            finally:
+                conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
+
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchone())

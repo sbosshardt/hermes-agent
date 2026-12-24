@@ -27,3 +27,24 @@ def test_worker_auto_recall_metrics_round_trip(backend, scope_a, tmp_path):
         }
     finally:
         store.close()
+
+
+def test_failed_prefetch_round_trips_as_failure_through_worker(backend, scope_a, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from agent.turn_context import _memory_turn_start_and_prefetch
+
+    owner = backend.open(scope_a)
+    _holder, store, _scope = setup_store(owner, tmp_path)
+    try:
+        memory = MagicMock()
+        memory.prefetch_all.side_effect = TimeoutError("private")
+        agent = SimpleNamespace(_session_db=store, _session_db_created=True, session_id="owned",
+                                _user_turn_count=1, _memory_manager=memory)
+        assert _memory_turn_start_and_prefetch(agent, "What did we decide?", None, "") == ""
+        row = owner.sessions.get("owned")
+        assert (row.auto_recall_attempt_count, row.auto_recall_success_count, row.auto_recall_failure_count) == (1, 0, 1)
+    finally:
+        store.close()
+

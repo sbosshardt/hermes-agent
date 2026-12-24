@@ -561,6 +561,17 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             patch_session_model_config(holder, session_id, dict(patch))
 
+    def update_auto_recall_metrics(self, session_id: SessionId, *, attempts: int, failures: int = 0,
+                                   latency_ms: Optional[int] = None) -> None:
+        from ._store.recall_telemetry import recall_delta, write_recall_delta
+
+        holder = self._store.attached_holder()
+        delta = recall_delta(attempts, failures, latency_ms)
+        if holder is None or delta is None:
+            return
+        with refusals(holder, session_id):
+            holder._execute_optional_write(lambda conn: write_recall_delta(conn, session_id, delta))
+
     def patch_model_config_at_tip(self, session_id: SessionId, patch: Mapping[str, Any]) -> SessionId:
         holder = self._store.holder()
         tip = session_id

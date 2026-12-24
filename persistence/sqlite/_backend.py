@@ -358,6 +358,22 @@ class SQLiteStore:
         """Open the store now, so an unopenable store raises its typed error here instead of on the first verb."""
         self.holder()
 
+    def attached_holder(self) -> Optional[StoreHolder]:
+        """Observe this handle's existing holder without opening or replacing it."""
+        backend = self._backend
+        if not backend._lock.acquire(blocking=False):
+            return None
+        try:
+            if backend._closed:
+                raise RuntimeError("SQLite backend used after close")
+            held = self._held
+            if held is not None and (held is backend._holders.get(self.scope.hermes_home_key)
+                                     or held in backend._retired):
+                return held
+            return None
+        finally:
+            backend._lock.release()
+
     def serves_same_store(self, other: object) -> bool:
         """Whether ``other`` reads and writes through this handle's holder: the same file and generation."""
         return isinstance(other, SQLiteStore) and self.holder() is other.holder()
