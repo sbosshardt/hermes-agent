@@ -1142,6 +1142,13 @@ def _recover_via_lost_and_found(
             f"{guessed} salvaged row(s) matched no known physical column layout and were mapped "
             f"positionally ({widths}); their fields may be shifted. Inspect those sessions before trusting them."
         )
+    ambiguous_fork = mapping["ambiguous_fork_layout_rows"]
+    if ambiguous_fork:
+        plausibility_errors.append(
+            f"{ambiguous_fork} salvaged session row(s) have ambiguous non-NULL fields with a plausible "
+            "v0.23 fork column layout. Only fields with an agreed column name were mapped; inspect the output "
+            "before trusting it."
+        )
     if plausibility_errors:
         verification["errors"].extend(plausibility_errors)
         verification["healthy"] = False

@@ -21,7 +21,7 @@ from ._recovery import (
     _AUXILIARY_TABLE_SCHEMAS, _AUXILIARY_TABLES, _CANONICAL_TABLES, _DANGLING_TOOL_PIN, _count_rows,
     _immediate_transaction, _placeholder_titles, _quoted_columns, _table_columns,
 )
-from ._schema_history import SCHEMA_HISTORY, reachable_physical_layouts
+from ._schema_history import SCHEMA_HISTORY, reachable_physical_layouts, reachable_v023_fork_layouts
 
 logger = logging.getLogger("hermes_cli.session_lost_and_found")
 
@@ -567,7 +567,9 @@ class LayoutEvidence:
             self.rows_by_width.setdefault(len(cells), []).append(cells)
 
 
-def infer_physical_layouts(evidence: LayoutEvidence, dest_types: dict[str, str]) -> dict[int, list[Optional[str]]]:
+def infer_physical_layouts(
+    evidence: LayoutEvidence, dest_types: dict[str, str],
+) -> tuple[dict[int, list[Optional[str]]], dict[int, tuple[int, ...]]]:
     """Infer which source column each record position holds, per field count.
 
     Salvaged records carry no schema. Every layout a real store can have is,
@@ -584,12 +586,14 @@ def infer_physical_layouts(evidence: LayoutEvidence, dest_types: dict[str, str])
     resolves to. A position is ``None`` when the surviving layouts disagree
     on it (the cells there did not discriminate — typically all NULL/zero
     counters) so the caller can leave that column alone rather than guess.
-    Returns an empty dict when no known layout fits the records.
+    The second result identifies contested positions at widths where a v0.23
+    fork layout is plausible. Non-NULL cells in those positions cannot be
+    verified, even when the unambiguous columns mapped correctly.
     """
 
     kind = evidence.kind
     if kind not in SCHEMA_HISTORY or not evidence.widths:
-        return {}
+        return {}, {}
     by_position = evidence.by_position
     verdicts: dict[tuple[str, Any], bool] = {}
 
@@ -627,13 +631,21 @@ def infer_physical_layouts(evidence: LayoutEvidence, dest_types: dict[str, str])
     # while the table had exactly ``k`` columns (ADD COLUMN runs at startup,
     # before any row is written), so its layout is a chain state of exactly
     # that length.
-    survivors_by_width: dict[int, list[tuple[str, ...]]] = {w: [] for w in sorted(evidence.widths)}
+    survivors_by_width: dict[int, set[tuple[str, ...]]] = {w: set() for w in sorted(evidence.widths)}
     for layout in reachable_physical_layouts(kind, accept):
         bucket = survivors_by_width.get(len(layout))
-        if bucket is not None and layout not in bucket:
-            bucket.append(layout)
+        if bucket is not None:
+            bucket.add(layout)
+    fork_widths: set[int] = set()
+    if kind == "sessions":
+        for layout in reachable_v023_fork_layouts(max(evidence.widths), accept):
+            width = len(layout)
+            if width in survivors_by_width:
+                survivors_by_width[width].add(layout)
+                fork_widths.add(width)
 
     result: dict[int, list[Optional[str]]] = {}
+    fork_ambiguous_positions: dict[int, tuple[int, ...]] = {}
     for width, survivors in survivors_by_width.items():
         if not survivors:
             continue
@@ -647,7 +659,9 @@ def infer_physical_layouts(evidence: LayoutEvidence, dest_types: dict[str, str])
             names = {layout[index] for layout in survivors}
             consensus.append(names.pop() if len(names) == 1 else None)
         result[width] = consensus
-    return result
+        if width in fork_widths and len(survivors) > 1:
+            fork_ambiguous_positions[width] = tuple(i for i, name in enumerate(consensus) if name is None)
+    return result, fork_ambiguous_positions
 
 
 def _insert_named_row(
@@ -725,7 +739,7 @@ def map_lost_and_found_rows(lf_conn: sqlite3.Connection, dest: sqlite3.Connectio
     report: dict[str, Any] = {
         "direct_table_rows": {}, "mapped": {"sessions": 0, "messages": 0, "session_model_usage": 0},
         "legacy_minimal_sessions": 0, "mapped_by_layout": 0, "unrecognized_layout_rows": 0,
-        "unrecognized_layout_widths": {}, "inferred_layouts": {},
+        "unrecognized_layout_widths": {}, "ambiguous_fork_layout_rows": 0, "inferred_layouts": {},
         "unmapped_rows": 0, "insert_conflicts": 0, "lost_and_found_tables": [],
     }
     with _immediate_transaction(dest):
@@ -773,12 +787,12 @@ def map_lost_and_found_rows(lf_conn: sqlite3.Connection, dest: sqlite3.Connectio
                 report["unmapped_rows"] += 1
             else:
                 evidence[kind].add(cells)
-        layouts = {kind: infer_physical_layouts(evidence[kind], dest_types[kind]) for kind in targets}
+        inferred = {kind: infer_physical_layouts(evidence[kind], dest_types[kind]) for kind in targets}
         # Per kind and record width, the column each position resolved to (None where the surviving
         # layouts disagreed and the cell was left to the destination default).
         report["inferred_layouts"] = {
             kind: {str(width): list(layout) for width, layout in by_width.items()}
-            for kind, by_width in layouts.items() if by_width
+            for kind, (by_width, _) in inferred.items() if by_width
         }
 
         # Pass 2: insert. Records whose width resolved to a layout are mapped by column name (#101409);
@@ -787,7 +801,10 @@ def map_lost_and_found_rows(lf_conn: sqlite3.Connection, dest: sqlite3.Connectio
             if kind is None:
                 continue  # counted in pass 1
             columns, defaults = targets[kind]
-            layout = layouts[kind].get(len(cells))
+            layouts, fork_ambiguity = inferred[kind]
+            layout = layouts.get(len(cells))
+            if any(cells[i] is not None for i in fork_ambiguity.get(len(cells), ())):
+                report["ambiguous_fork_layout_rows"] += 1
             legacy_minimal = kind == "sessions" and nfield == SESSIONS_LEGACY_MINIMAL_NFIELD
             if layout is None and not legacy_minimal:
                 report["unrecognized_layout_rows"] += 1

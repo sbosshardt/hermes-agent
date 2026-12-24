@@ -86,22 +86,61 @@ def reachable_physical_layouts(
     prunes against real cells, which keeps it in the low thousands.
     """
 
-    snapshots = declared_snapshots(table)
+    yield from _walk_layouts(declared_snapshots(table), accept)
+
+
+def reachable_v023_fork_layouts(
+    max_width: int,
+    accept: Callable[[tuple[str, ...], int], bool],
+) -> Iterator[tuple[str, ...]]:
+    """Only layouts that went through the v0.23 fork before later releases."""
+    snapshots = declared_snapshots("sessions")
+    # The fork shipped after event 32 but before prompt_cache_clock and project_id.
+    fork_index = next(
+        i + 1 for i, (label, _) in enumerate(SCHEMA_HISTORY["sessions"].events, 1)
+        if label == "32 2026-10-18T10:11Z 1fc1999769"
+    )
+    fork = list(snapshots[fork_index - 1])
+    # v0.23 local patch 90214c887a: same columns as v1, different insertion point.
+    after_calls = fork.index("api_call_count") + 1
+    fork[after_calls:after_calls] = (
+        "auto_recall_attempt_count", "auto_recall_success_count", "auto_recall_failure_count",
+        "auto_recall_total_latency_ms", "auto_recall_min_latency_ms", "auto_recall_max_latency_ms",
+    )
+    if len(fork) > max_width:
+        return  # no fork layout can fit; ALTER ADD never shortens one
+    snapshots.insert(fork_index, tuple(fork))
+    yield from _walk_layouts(
+        snapshots, lambda layout, start: len(layout) <= max_width and accept(layout, start), via=fork_index,
+    )
+
+
+def _walk_layouts(
+    snapshots: list[tuple[str, ...]],
+    accept: Optional[Callable[[tuple[str, ...], int], bool]],
+    *,
+    via: Optional[int] = None,
+) -> Iterator[tuple[str, ...]]:
+    # On the fork path, stores were either created on the fork or upgraded
+    # to it. They cannot appear on that path by skipping over its snapshot.
+    root_limit = len(snapshots) if via is None else via + 1
     seen: dict[tuple[str, ...], int] = {}
     frontier: list[tuple[tuple[str, ...], int]] = []
-    for index, snapshot in enumerate(snapshots):
+    for index, snapshot in enumerate(snapshots[:root_limit]):
         if snapshot in seen:
             continue
         if accept is not None and not accept(snapshot, 0):
             continue
         seen[snapshot] = index
         frontier.append((snapshot, index))
-        yield snapshot
+        if via is None or index >= via:
+            yield snapshot
     while frontier:
         next_frontier: list[tuple[tuple[str, ...], int]] = []
         for layout, index in frontier:
             have = set(layout)
-            for later in range(index + 1, len(snapshots)):
+            limit = root_limit if via is not None and index < via else len(snapshots)
+            for later in range(index + 1, limit):
                 added = tuple(c for c in snapshots[later] if c not in have)
                 if not added:
                     continue
@@ -112,7 +151,8 @@ def reachable_physical_layouts(
                     continue
                 seen[candidate] = later
                 next_frontier.append((candidate, later))
-                yield candidate
+                if via is None or later >= via:
+                    yield candidate
         frontier = next_frontier
 
 
