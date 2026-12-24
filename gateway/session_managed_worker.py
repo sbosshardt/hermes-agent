@@ -843,6 +843,22 @@ async def _spawn_registered_worker(authority, ref, row, policy=None):
     return worker, process, detachable
 
 
+def _fresh_worker_outbox(home, admission_id):
+    # reserve_for_admission always mints a NEW pid/secret claim. No retained
+    # directory (including a child's journal) belongs to that new claim.
+    from agent.managed_worker import outbox_dir
+    try:
+        directory = outbox_dir(home, 'admission-worker:' + admission_id)
+        if directory.parent.is_symlink():
+            return False
+        directory.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 async def admit_managed(authority, ref, row, policy):
     """The ingress route into a managed worker. A removed folder is refused before a worker exists,
     like the in-process runner: a worker failing in its policy scope reads as a LOST execution
@@ -854,10 +870,29 @@ async def admit_managed(authority, ref, row, policy):
         authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
         return result['final_response']
     result = _unsupported_command_result(row)
-    if result is not None:
-        authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
-        return result['final_response']
-    return await execute_managed(authority, ref, row, policy)
+    if result is None:
+        # Shutdown must see this generation even before execute_managed takes over.
+        spawning = _mark_spawning(authority, ref, row)
+        try:
+            fresh = await asyncio.to_thread(_fresh_worker_outbox, authority.profile_id, row['admission_id'])
+        except asyncio.CancelledError:
+            # No worker or reservation yet. Return normally so the drain settles
+            # its started row; a concurrent Stop below supplies its own cause.
+            return _interrupted_before_bootstrap(authority, row)
+        finally:
+            stopped = _stopped_before_spawn(authority, ref, row)
+            if spawning.get(ref.session_id) == row.get('generation'):
+                spawning.pop(ref.session_id, None)
+        if stopped:
+            return ''
+        if fresh:
+            return await execute_managed(authority, ref, row, policy)
+        text = 'Managed worker outbox unavailable. Retained work requires review.'
+        result = {'failed': True, 'completed': False, 'failure_retryable': False,
+                  'failure_reason': 'managed_route_unsupported', 'api_calls': 0,
+                  'final_response': text, 'error': text, 'messages': []}
+    authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
+    return result['final_response']
 
 
 def _unsupported_command_result(row):
